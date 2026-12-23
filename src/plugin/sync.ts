@@ -72,3 +72,13 @@ export async function syncVault(local:LocalVault, remote:RemoteVault, state:Sync
   }
   return {pulled,pushed,deleted,conflicts:[...new Set(failures)]};
 }
+
+// A receipt must describe a verified local copy, not simply a successful HTTP read.
+// Superseded revisions need not be applied; the next sync always reads the live head.
+export type Delivery = {id:string;path:string;sha:string;deleted:boolean};
+export async function deliveryReceipt(local:LocalVault,state:SyncState,item:Delivery):Promise<'applied'|'conflict'|null> {
+  if (state.conflicts[item.path]) return 'conflict';
+  const text=await local.read(item.path),base=state.files[item.path];
+  if (item.deleted) return text===null&&!base?'applied':null;
+  return text!==null&&base?.sha===item.sha&&base.hash===await digest(text)?'applied':null;
+}

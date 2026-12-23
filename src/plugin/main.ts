@@ -1,6 +1,6 @@
 import { Notice, Plugin, PluginSettingTab, Setting, TFile, requestUrl, normalizePath, Modal } from 'obsidian';
 import { CONFLICT_FOLDER, digest, endpoint, included, HttpError, type NoteContent, type RemoteNote } from '../shared';
-import { emptyState, syncVault, type LocalVault, type RemoteVault, type SyncState } from './sync';
+import { emptyState, syncVault, deliveryReceipt, type Delivery, type LocalVault, type RemoteVault, type SyncState } from './sync';
 interface Settings { server:string; enabled:boolean; intervalSeconds:number }
 const defaults:Settings={server:'',enabled:false,intervalSeconds:60};
 export default class SemanticEnginePlugin extends Plugin {
@@ -62,6 +62,26 @@ export default class SemanticEnginePlugin extends Plugin {
     write:(path,content,sha)=>this.api<RemoteNote>('/api/note','PUT',{path,content,expected_sha:sha}),
     remove:async(path,sha)=>{await this.api('/api/note','DELETE',{path,expected_sha:sha});},
   };}
+  private async acknowledgeDeliveries() {
+    const key=this.stateKey()+':device-id';
+    let device=this.app.loadLocalStorage(key) as string|null;
+    if (!device) {device=crypto.randomUUID();this.app.saveLocalStorage(key,device);}
+    const cacheKey=this.stateKey()+':receipts';
+    const sent=(this.app.loadLocalStorage(cacheKey)||{}) as Record<string,string>;
+    let offset:number|null=0;
+    do {
+      const page:{deliveries:Delivery[];next_offset:number|null}=await this.api('/api/deliveries?offset='+offset);
+      for (const item of page.deliveries) {
+        if (sent[item.id]==='applied') continue;
+        const status=await deliveryReceipt(this.local(),this.state,item);
+        if (!status||sent[item.id]===status) continue;
+        await this.api('/api/ack','POST',{operation_id:item.id,device_id:device,sha:item.sha,status});
+        sent[item.id]=status;
+        this.app.saveLocalStorage(cacheKey,sent);
+      }
+      offset=page.next_offset;
+    } while(offset!==null);
+  }
   private async folders(path:string) {
     const parts=path.split('/');parts.pop();let prefix='';
     for(const p of parts) {prefix=prefix?prefix+'/'+p:p;if(!this.app.vault.getAbstractFileByPath(prefix)){try{await this.app.vault.createFolder(prefix);}catch(e){if(!this.app.vault.getAbstractFileByPath(prefix))throw e;}}}
@@ -90,8 +110,9 @@ export default class SemanticEnginePlugin extends Plugin {
     if(!this.settings.enabled){if(notify)new Notice('Enable sync in Semantic Engine settings after reviewing the server and exclusions.');return;}
     this.busy=true;this.setStatus('Syncing');
     try {
-      const config=await this.api<{excluded_prefixes:string[]}>('/api/config');this.excluded=config.excluded_prefixes;
+      const config=await this.api<{excluded_prefixes:string[];delivery_receipts?:boolean}>('/api/config');this.excluded=config.excluded_prefixes;
       const result=await syncVault(this.local(),this.remote(),this.state,()=>this.checkpoint(),this.excluded);
+      if(config.delivery_receipts)await this.acknowledgeDeliveries();
       this.setStatus(result.conflicts.length?`${result.conflicts.length} notes need attention`:'Synced');
       if(result.pushed||result.deleted)await this.api('/api/sync','POST',{});
       if(notify||result.conflicts.length)new Notice(`Semantic Engine: ${result.pushed} uploaded, ${result.pulled} downloaded, ${result.deleted} deleted. ${result.conflicts.length} notes need attention.`);

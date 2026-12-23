@@ -213,4 +213,30 @@ describe('R2 vault with real local R2, OAuth, sync and indexing',()=>{
     const result=await (await h.api('/api/search','POST',{query:'Purple telescope'})).json() as any;
     expect(result.results.find((r:any)=>r.id==='Ideas.md').text).toContain('Purple telescope');
   });
+  it('exposes tracked writes only with write consent, replays and reports index/delivery status',async()=>{
+    const reader=await token(),writer=await token(true);
+    const tools=await rpc(reader.access_token,'tools/list');
+    expect(tools.body.result.tools.map((t:any)=>t.name)).not.toContain('append_note');
+    const listed=await rpc(writer.access_token,'tools/list');
+    expect(listed.body.result.tools.map((t:any)=>t.name)).toContain('restore_revision');
+    const call=async(name:string,args:any)=>{
+      const r=await rpc(writer.access_token,'tools/call',{name,arguments:args});
+      expect(r.body.result.isError).not.toBe(true);
+      return JSON.parse(r.body.result.content[0].text);
+    };
+    const created=await call('write_note',{path:'Tracked.md',content:'base',expected_sha:null,operation_id:'tracked-create-00001'});
+    const args={path:'Tracked.md',content:'\nnew text',expected_sha:created.sha,operation_id:'tracked-append-00001'};
+    const edited=await call('append_note',args);
+    expect((await call('append_note',args)).sha).toBe(edited.sha);
+    expect((await call('get_write_status',{operation_id:args.operation_id})).delivery).toBe('pending');
+    await h.sync();
+    expect((await call('get_write_status',{operation_id:args.operation_id})).index_state).toBe('indexed');
+    expect((await call('list_note_revisions',{path:'Tracked.md'})).versions).toHaveLength(2);
+    const deleted=await call('delete_note',{path:'Tracked.md',expected_sha:edited.sha,operation_id:'tracked-delete-00001'});
+    expect(deleted.deleted).toBe(true);
+    await call('restore_revision',{path:'Tracked.md',revision:created.sha,expected_sha:null,operation_id:'tracked-restore-0001'});
+    expect((await call('get_note',{path:'Tracked.md'})).text).toBe('base');
+    expect((await call('get_write_status',{operation_id:args.operation_id})).delivery).toBe('superseded');
+  });
+
 });
