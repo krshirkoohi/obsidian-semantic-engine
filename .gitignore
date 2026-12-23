@@ -24,3 +24,5 @@ coverage/
 artifacts/
 *.log
 *.credentials.json
+
+wrangler.r2.deploy.json

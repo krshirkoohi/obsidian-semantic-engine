@@ -1,6 +1,6 @@
 # Security and privacy
 
-Included Markdown goes to a private GitHub repository. Cloudflare D1 holds note text and metadata; Workers AI processes text into embeddings; Vectorize stores them. ChatGPT receives tool results. This is not end-to-end encrypted processing: these providers and account owners are within the trust boundary.
+Included Markdown goes to a private Cloudflare R2 bucket or a private GitHub repository. Cloudflare D1 holds note text and metadata; Workers AI processes text into embeddings; Vectorize stores them. Connected AI clients receive tool results. This is not end-to-end encrypted processing: these providers and account owners are within the trust boundary.
 
 One deployment serves one vault. Every authorised reader can access all included notes. Use separate deployments for unrelated users.
 
@@ -23,7 +23,7 @@ Only safe relative Markdown paths are eligible. Hidden folders, reserved filesys
 
 ## Limits
 
-Exclusions and deletion do not erase previous Git history, provider backups or tool results. Use provider data-removal procedures when necessary.
+Exclusions and deletion do not erase previous R2 revisions or Git history, provider backups or tool results. Use provider data-removal procedures when necessary.
 
 Rotating the owner password prevents new connections with that password but does not revoke existing OAuth grants. Revoke those separately. Rotating the device token disconnects devices using it. Setting `ENABLE_CHATGPT_WRITES=false` suppresses write tools even for an earlier write-authorised token.
 

@@ -1,5 +1,33 @@
 # Verification record
 
+## Version 0.2.1
+
+- Neutral product documentation, configuration defaults, test fixtures and release metadata. Existing storage identifiers, MCP URL, plugin ID and OAuth scopes are unchanged.
+- OAuth consent form uses a same-origin referrer policy, a validated callback origin in the content security policy and a browser-bound, one-use consent cookie. Copied passwords with surrounding whitespace are accepted when the stored secret has none.
+- The native ChatGPT connection completed OAuth and invoked `sync_status` against the deployed R2 service. This preceding live test used an empty vault after synthetic-note cleanup. No real notes were imported.
+- Native Obsidian installation and first sync of the owner’s vault, Claude account testing and public directory publication remain outstanding.
+
+## Version 0.2.0 (23 December 2026)
+
+- 45 passing tests in four files, including three new integration tests with real local R2 bindings and the production Worker.
+- Tests cover concurrent first writes, stale edits/deletes, recoverable history and a round trip through two separately authorised MCP clients.
+- Type checking, plugin and Worker builds, both GitHub and R2 Wrangler deployment dry runs, and package checksum validation passed.
+- AI and Vectorize remain fixtures in these local tests. No cloud resources were deployed, no real accounts connected, and no personal vault data accessed. Native device tests and live semantic retrieval still need verification.
+
+---
+
+## Live acceptance (23 December 2026)
+
+- Deployed a separate Cloudflare R2 vault with the Worker, D1, KV, Vectorize, Workers AI and SQLite Durable Object bindings.
+- Unauthenticated device and MCP requests rejected with HTTP 401.
+- Synthetic Markdown round trip, live semantic retrieval using a paraphrased query, two independent OAuth clients, cross-client reads and edits, stale revision rejection, reindexing, deletion and restoration passed.
+- After cleanup the current vault and search index contained no synthetic active notes, no stale search results and zero index errors. Immutable synthetic revision history remains.
+- Native Codex CLI registered the server and completed DCR/PKCE OAuth login in an isolated configuration. No model inference test was run.
+- Private ChatGPT plugin package created with OAuth metadata. Native ChatGPT account OAuth and `sync_status` subsequently succeeded; real Claude/Obsidian device tests remain.
+- No paid Workers plan upgrade or personal vault access. R2 subscription activation was authorised by the owner. Account billing visibility was unavailable; ongoing usage must stay within included allowances.
+
+## Historical version 0.1.0
+
 Date: 4 October 2026. Target: version 0.1.0.
 
 ## Executed automatically
