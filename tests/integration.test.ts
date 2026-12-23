@@ -2,6 +2,8 @@ import { beforeAll,afterAll,describe,it,expect } from 'vitest';
 import { createHash,randomBytes } from 'node:crypto';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import * as integrity from '../src/worker/r2-integrity';
+import { exportSnapshot, restoreSnapshot, verifySnapshot } from '../scripts/r2-backup.mjs';
 import { harness,ORIGIN,PASSWORD,SYNC_TOKEN,hash } from './helpers';
 let h:Awaited<ReturnType<typeof harness>>;
 async function authorisation(write=false, readScope="notes:read offline_access", password=PASSWORD){
@@ -213,4 +215,72 @@ describe('R2 vault with real local R2, OAuth, sync and indexing',()=>{
     const result=await (await h.api('/api/search','POST',{query:'Purple telescope'})).json() as any;
     expect(result.results.find((r:any)=>r.id==='Ideas.md').text).toContain('Purple telescope');
   });
+  it('serialises a simultaneous OAuth MCP edit and device edit without losing the winner',async()=>{
+    const path='Race.md',created=await h.api('/api/note','PUT',{path,content:'baseline',expected_sha:null});
+    const {sha}=await created.json() as any,writer=await token(true);
+    const [device,agent]=await Promise.all([
+      h.api('/api/note','PUT',{path,content:'phone edit',expected_sha:sha}),
+      rpc(writer.access_token,'tools/call',{name:'write_note',arguments:{path,content:'agent edit',expected_sha:sha}})
+    ]);
+    const deviceWon=device.status===200,agentWon=agent.body.result?.isError!==true;
+    expect(Number(deviceWon)+Number(agentWon)).toBe(1);
+    const note=await (await h.api('/api/note?path='+path)).json() as any;
+    expect(note.content).toBe(deviceWon?'phone edit':'agent edit');
+    const history=await (await h.api('/api/history?path='+path)).json() as any;
+    expect(history.versions.map((v:any)=>v.content)).toEqual([note.content,'baseline']);
+  });
+  it('exports committed live and deleted history, detects corruption, and restores into independent R2',async()=>{
+    const path='Deleted backup.md';
+    const created=await h.api('/api/note','PUT',{path,content:'irreplaceable synthetic research',expected_sha:null});
+    const {sha}=await created.json() as any;
+    expect((await h.api('/api/note','DELETE',{path,expected_sha:sha})).status).toBe(200);
+    const source=await h.mf.getR2Bucket('VAULT_R2'),archive=new Map<string,string>();
+    const getSource=async(key:string)=>{const object=await source.get(key);if(!object)throw new Error('missing');return object.text();};
+    const putArchive=async(key:string,body:string)=>{archive.set(key,body);};
+    const exported=await exportSnapshot(getSource,putArchive,integrity);
+    const getArchive=async(key:string)=>{const body=archive.get(key);if(body===undefined)throw new Error('missing');return body;};
+    expect((await verifySnapshot(getArchive,integrity)).commit).toBe(exported.commit);
+    const keys=[...archive.keys()];expect(keys.at(-1)).toBe(integrity.MANIFEST);
+    const corrupted=keys.find(k=>k!==integrity.MANIFEST)!;
+    await expect(restoreSnapshot(async(key:string)=>key===corrupted?'corrupt':getArchive(key),async()=>{throw new Error('must not write');},integrity)).rejects.toThrow('Invalid R2');
+    const isolated=await harness('r2');
+    try{
+      const target=await isolated.mf.getR2Bucket('VAULT_R2');
+      await restoreSnapshot(getArchive,async(key:string,body:string)=>{
+        const result=await target.put(key,body,{onlyIf:{etagDoesNotMatch:'*'}});
+        if(!result)throw new Error('restore destination is not empty');
+      },integrity);
+      const restored=await (await isolated.api('/api/notes')).json() as any;
+      expect(restored.commit).toBe(exported.commit);
+      expect(restored.notes).toEqual((await (await h.api('/api/notes')).json() as any).notes);
+      const history=await (await isolated.api('/api/history?path='+encodeURIComponent(path))).json() as any;
+      expect(history.versions.map((v:any)=>v.content)).toEqual([null,'irreplaceable synthetic research']);
+      expect((await isolated.api('/api/note','PUT',{path,content:history.versions[1].content,expected_sha:null})).status).toBe(200);
+      expect((await (await isolated.api('/api/note?path='+encodeURIComponent(path))).json() as any).content).toBe('irreplaceable synthetic research');
+    }finally{await isolated.close();}
+  });
+  it('ignores orphan revisions left by interruption before manifest publication',async()=>{
+    const path='Unpublished.md',source=await h.mf.getR2Bucket('VAULT_R2');
+    const raw=JSON.stringify({path,content:'never acknowledged',previous:null,at:new Date().toISOString()});
+    const sha=createHash('sha256').update(raw).digest('hex');
+    await source.put(integrity.revisionKey(sha),raw);
+    expect((await h.api('/api/note?path='+path)).status).toBe(404);
+    expect((await (await h.api('/api/history?path='+path)).json() as any).versions).toEqual([]);
+    const archive=new Map<string,string>();
+    await exportSnapshot(async(key:string)=>{const o=await source.get(key);if(!o)throw new Error('missing');return o.text();},async(key:string,body:string)=>{archive.set(key,body);},integrity);
+    expect(archive.has(integrity.revisionKey(sha))).toBe(false);
+  });
+  it('rejects a corrupted inventory rather than presenting it as an empty vault',async()=>{
+    const source=await h.mf.getR2Bucket('VAULT_R2'),raw=await (await source.get(integrity.MANIFEST))!.text();
+    try{
+      const bad=JSON.parse(raw);bad.heads={};
+      await source.put(integrity.MANIFEST,JSON.stringify(bad));
+      expect((await h.api('/api/notes')).status).toBe(503);
+      expect((await h.api('/api/note','PUT',{path:'Unknown.md',content:'x',expected_sha:null})).status).toBe(503);
+      await source.delete(integrity.MANIFEST);
+      expect((await h.api('/api/notes')).status).toBe(503);
+      expect((await h.api('/api/note','PUT',{path:'Unknown.md',content:'x',expected_sha:null})).status).toBe(503);
+    }finally{await source.put(integrity.MANIFEST,raw);}
+  });
+
 });
