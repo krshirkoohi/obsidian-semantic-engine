@@ -29,11 +29,11 @@ export default class SemanticEnginePlugin extends Plugin {
     this.registerEvent(this.app.vault.on('create',()=>this.schedule()));
     this.registerEvent(this.app.vault.on('modify',()=>this.schedule()));
     this.registerEvent(this.app.vault.on('delete',file=>{
-      if(!this.suppress.has(file.path)) {const deleted=Object.keys(this.state.files).filter(p=>p===file.path||p.startsWith(file.path+'/'));this.state.deleted=[...new Set([...this.state.deleted,...deleted])];void this.checkpoint();}
+      if(!this.suppress.has(file.path)) {const deleted=[...Object.keys(this.state.files),...Object.keys(this.state.pending||{})].filter(p=>p===file.path||p.startsWith(file.path+'/'));this.state.deleted=[...new Set([...this.state.deleted,...deleted])];void this.checkpoint();}
       this.schedule();
     }));
     this.registerEvent(this.app.vault.on('rename',(file,old)=>{
-      if(!this.suppress.has(old)) {const deleted=Object.keys(this.state.files).filter(p=>p===old||p.startsWith(old+'/'));this.state.deleted=[...new Set([...this.state.deleted,...deleted])];void this.checkpoint();}
+      if(!this.suppress.has(old)) {const deleted=[...Object.keys(this.state.files),...Object.keys(this.state.pending||{})].filter(p=>p===old||p.startsWith(old+'/'));this.state.deleted=[...new Set([...this.state.deleted,...deleted])];void this.checkpoint();}
       this.schedule();
     }));
     this.registerInterval(window.setInterval(()=>{if(this.settings.enabled) void this.sync();},Math.max(30,this.settings.intervalSeconds)*1000));
@@ -114,14 +114,14 @@ export default class SemanticEnginePlugin extends Plugin {
       const local=await this.app.vault.read(file);
       let remote:NoteContent;
       try{remote=await this.remote().read(file.path);}catch(e){
-        if(e instanceof HttpError&&e.status===404&&choice==='local'){const saved=await this.remote().write(file.path,local,null);this.state.files[file.path]={sha:saved.sha,hash:await digest(local)};delete this.state.conflicts[file.path];await this.checkpoint();new Notice('Local note restored to the cloud.');return;}
+        if(e instanceof HttpError&&e.status===404&&choice==='local'){const saved=await this.remote().write(file.path,local,null);this.state.files[file.path]={sha:saved.sha,hash:await digest(local)};delete this.state.pending?.[file.path];delete this.state.conflicts[file.path];await this.checkpoint();new Notice('Local note restored to the cloud.');return;}
         throw e;
       }
       // Save both versions before explicitly resolving the conflict.
       await this.local().conflict(file.path,remote.content,remote.sha);
       if(choice==='remote')await this.local().conflict(file.path,local,await digest(local));
       if(choice==='remote')await this.local().replace(file.path,remote.content,local);
-      this.state.files[file.path]={sha:remote.sha,hash:await digest(remote.content)};delete this.state.conflicts[file.path];await this.checkpoint();
+      this.state.files[file.path]={sha:remote.sha,hash:await digest(remote.content)};delete this.state.pending?.[file.path];delete this.state.conflicts[file.path];await this.checkpoint();
       new Notice(choice==='local'?'Conflict resolved. Sync will upload this device copy.':'Cloud copy restored.');
     }catch(e){new Notice(e instanceof Error?e.message:'Could not resolve conflict.');}
     finally{this.busy=false;}
