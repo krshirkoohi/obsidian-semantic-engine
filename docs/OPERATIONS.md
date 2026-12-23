@@ -4,7 +4,7 @@
 
 Open the original note and compare its copy under **Semantic Engine Conflicts**. Merge manually, then run **Resolve current note conflict: keep this device copy**, followed by sync. Or choose **use cloud copy**; it saves the local text before replacement.
 
-For a local deletion versus remote edit, undo the deletion or restore the current cloud note locally, then resolve it. For a remote deletion versus local edit, keeping the local copy explicitly recreates it. Conflict copies are never uploaded.
+For a local deletion versus remote edit, undo the deletion or restore the current cloud note locally, then resolve it. For a remote deletion, even an unchanged local note is retained for review. Keeping the local copy explicitly recreates it; to accept the deletion, verify the cloud history, preserve an independent copy if needed, then delete the local original while the plugin is active. Conflict copies are never uploaded.
 
 ## Lag and recovery
 
@@ -26,7 +26,7 @@ Disconnect through the MCP client to request revocation where supported. To revo
 
 ## Backups and rebuilds
 
-Keep a separate backup of the private source vault (R2 bucket or GitHub repository) against account loss. To rebuild the mirror, provision fresh D1 and Vectorize resources together, apply the schema and change both bindings. Keep the same source vault. The next refresh imports it. Check the replacement before deleting old stores, and do not share stores between two active coordinators.
+See the [reliability audit and R2 backup/restore procedure](RELIABILITY-AUDIT.md). Keep a separate backup of the private source vault (R2 bucket or GitHub repository) against account loss. To rebuild the mirror, provision fresh D1 and Vectorize resources together, apply the schema and change both bindings. Keep the same source vault. The next refresh imports it. Check the replacement before deleting old stores, and do not share stores between two active coordinators.
 
 ## Pause and remove
 
