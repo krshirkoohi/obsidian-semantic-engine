@@ -37,17 +37,23 @@ receipt indicates observed local absence, not that the device previously held
 the file.
 
 A status of pending means no observed device receipt; acknowledged means at
-least one device applied the revision; conflict means a device reported a
-conflict; superseded means the current cloud head changed. Inspect the device
-lists even when one device has acknowledged. Search indexing is reported
-separately from device delivery; vector visibility is eventual. Background
-scheduled indexing still covers interrupted refreshes.
+least one device applied the revision and no device has an unresolved conflict;
+conflict means at least one device reported an unresolved conflict (even if
+another device applied it); superseded means the current cloud head changed.
+Inspect the device lists in every case. Search indexing is reported separately
+from device delivery; vector visibility is eventual. Background scheduled
+indexing still covers interrupted refreshes.
 
-The manifest supports up to 10,000 tracked AI operations before refusing further
-tracked writes. Back up and migrate the log before that limit. Receipts are
-private R2 objects; retain them with the manifest and revision objects. This is
-a single-owner system and the shared device token is trusted; receipt IDs are
-not independent device authentication. The original GitHub backend retains its
+The manifest keeps up to 1,000 recent or active operations inline. When that
+threshold is reached, the Worker archives older superseded operations to
+immutable private R2 objects under `vault/operations/<id>.json` before
+committing the updated manifest. Archived operations remain queryable through
+`get_write_status`, still honour idempotent retries and reject reused IDs with
+different parameters. A defensive cap of 10,000 inline operations remains as a
+safety stop. Receipts and archived operation records are private R2 objects;
+retain them with the manifest and revision objects in backups. This is a
+single-owner system and the shared device token is trusted; receipt IDs are not
+independent device authentication. The original GitHub backend retains its
 existing revision-checked MCP operations and does not gain R2 delivery tracking.
 
 ## Deployment gate

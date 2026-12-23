@@ -68,7 +68,8 @@ export async function syncMirror(env: Env) {
   const old = await env.DB.prepare('SELECT path,sha,active FROM notes').all<{path: string; sha: string; active: number}>();
   const oldMap = new Map(old.results.map(n => [n.path, n]));
   const current = new Set(snapshot.notes.map(n => n.path));
-  for (const note of old.results) if (!current.has(note.path)) await retire(env, note.path, true);
+  let retired = 0;
+  for (const note of old.results) if (!current.has(note.path)) { await retire(env, note.path, true); retired++; }
   const pending = snapshot.notes.filter(n => oldMap.get(n.path)?.sha !== n.sha || !oldMap.get(n.path)?.active);
   // Hide superseded content as soon as its GitHub revision is known.
   for (const note of pending) if (oldMap.get(note.path)?.active) await env.DB.prepare('UPDATE notes SET active=0 WHERE path=?').bind(note.path).run();
@@ -89,7 +90,7 @@ export async function syncMirror(env: Env) {
       await env.DB.prepare('INSERT OR REPLACE INTO index_errors(path,sha,error,attempted_at) VALUES(?,?,?,?)').bind(note.path, note.sha, 'Could not index this revision. Check note size/YAML and Cloudflare AI/Vectorize bindings.', new Date().toISOString()).run();
     }
   }
-  await rebuildLinks(env);
+  if (processed > 0 || retired > 0) await rebuildLinks(env);
   let gcPending = false;
   try { await collectGarbage(env); } catch { gcPending = true; }
   const remaining = pending.length - processed;
@@ -105,10 +106,11 @@ export async function mirrorStatus(env: Env) {
   return { ...Object.fromEntries(rows.results.map(r => [r.key, JSON.parse(r.value)])), errors: errors.results, vector_consistency: 'eventual', freshness_note: 'Search reflects the indexed snapshot. Use get_note for the current vault revision.' };
 }
 export class MirrorCoordinator {
-  private tail: Promise<unknown> = Promise.resolve();
+  private active: Promise<unknown> | null = null;
+  private queued: Promise<unknown> | null = null;
   constructor(private ctx: DurableObjectState, private env: Env) {}
-  private run() {
-    const task = this.tail.then(async () => {
+  private execute() {
+    return (async () => {
       try {
         const result = await syncMirror(this.env);
         if (result.continue) await this.ctx.storage.setAlarm(Date.now() + 30000);
@@ -117,9 +119,22 @@ export class MirrorCoordinator {
         await state(this.env, 'last_error', { at: new Date().toISOString(), message: 'Mirror refresh failed. Check vault storage access and Cloudflare bindings.' });
         throw new Error('Mirror refresh failed.');
       }
-    });
-    this.tail = task.catch(() => {});
-    return task;
+    })();
+  }
+  private run(): Promise<unknown> {
+    if (!this.active) {
+      const task = this.execute();
+      this.active = task.finally(() => { this.active = null; });
+      return task;
+    }
+    if (!this.queued) {
+      const next = this.active.catch(() => {}).then(() => {
+        this.queued = null;
+        return this.run();
+      });
+      this.queued = next;
+    }
+    return this.queued;
   }
   async fetch() { try { return Response.json(await this.run()); } catch { return Response.json({ error: 'Mirror refresh failed.' }, { status: 503 }); } }
   async alarm() { await this.run(); }

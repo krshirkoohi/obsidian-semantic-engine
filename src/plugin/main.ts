@@ -7,6 +7,7 @@ export default class SemanticEnginePlugin extends Plugin {
   settings:Settings=defaults;
   state:SyncState=emptyState();
   token='';busy=false;status='Not connected';
+  private rerun=false;
   private statusEl!:HTMLElement;
   private timer:number|undefined;
   private suppress=new Set<string>();
@@ -14,7 +15,12 @@ export default class SemanticEnginePlugin extends Plugin {
   private stateKey() {return `semantic-engine:${this.app.vault.getName()}:${this.settings.server}`;}
   private loadDevice() {
     this.token=this.app.loadLocalStorage(this.stateKey()+':token')||'';
-    this.state=this.app.loadLocalStorage(this.stateKey()+':state')||emptyState();
+    const raw=this.app.loadLocalStorage(this.stateKey()+':state') as Partial<SyncState>|null;
+    this.state={
+      files:raw?.files&&typeof raw.files==='object'?raw.files:{},
+      deleted:Array.isArray(raw?.deleted)?raw.deleted:[],
+      conflicts:raw?.conflicts&&typeof raw.conflicts==='object'?raw.conflicts:{},
+    };
   }
   async checkpoint() {this.app.saveLocalStorage(this.stateKey()+':state',this.state);}
   async onload() {
@@ -67,20 +73,32 @@ export default class SemanticEnginePlugin extends Plugin {
     let device=this.app.loadLocalStorage(key) as string|null;
     if (!device) {device=crypto.randomUUID();this.app.saveLocalStorage(key,device);}
     const cacheKey=this.stateKey()+':receipts';
-    const sent=(this.app.loadLocalStorage(cacheKey)||{}) as Record<string,string>;
-    let offset:number|null=0;
+    const rawSent=this.app.loadLocalStorage(cacheKey);
+    const sent=(rawSent&&typeof rawSent==='object'?rawSent:{}) as Record<string,string>;
+    const activeIds=new Set<string>();
+    let offset:number|null=0, ackFailures=0;
     do {
       const page:{deliveries:Delivery[];next_offset:number|null}=await this.api('/api/deliveries?offset='+offset);
       for (const item of page.deliveries) {
+        activeIds.add(item.id);
         if (sent[item.id]==='applied') continue;
         const status=await deliveryReceipt(this.local(),this.state,item);
         if (!status||sent[item.id]===status) continue;
-        await this.api('/api/ack','POST',{operation_id:item.id,device_id:device,sha:item.sha,status});
-        sent[item.id]=status;
-        this.app.saveLocalStorage(cacheKey,sent);
+        try {
+          await this.api('/api/ack','POST',{operation_id:item.id,device_id:device,sha:item.sha,status});
+          sent[item.id]=status;
+          this.app.saveLocalStorage(cacheKey,sent);
+        } catch { ackFailures++; }
       }
       offset=page.next_offset;
     } while(offset!==null);
+    // Prune superseded operation IDs so mobile localStorage stays bounded.
+    let pruned=false;
+    for (const id of Object.keys(sent)) {
+      if (!activeIds.has(id)) { delete sent[id]; pruned=true; }
+    }
+    if (pruned) this.app.saveLocalStorage(cacheKey,sent);
+    return ackFailures;
   }
   private async folders(path:string) {
     const parts=path.split('/');parts.pop();let prefix='';
@@ -106,18 +124,21 @@ export default class SemanticEnginePlugin extends Plugin {
     conflict:async(path,content,sha)=>{const copy=`${CONFLICT_FOLDER}/${path.replace(/\.md$/i,'')}.remote-${sha.slice(0,12)}.md`;if(!this.app.vault.getAbstractFileByPath(copy)){await this.folders(copy);await this.app.vault.create(copy,content);}},
   };}
   async sync(notify=false) {
-    if(this.busy)return;
+    if(this.busy){this.rerun=true;return;}
     if(!this.settings.enabled){if(notify)new Notice('Enable sync in Semantic Engine settings after reviewing the server and exclusions.');return;}
     this.busy=true;this.setStatus('Syncing');
     try {
       const config=await this.api<{excluded_prefixes:string[];delivery_receipts?:boolean}>('/api/config');this.excluded=config.excluded_prefixes;
       const result=await syncVault(this.local(),this.remote(),this.state,()=>this.checkpoint(),this.excluded);
-      if(config.delivery_receipts)await this.acknowledgeDeliveries();
-      this.setStatus(result.conflicts.length?`${result.conflicts.length} notes need attention`:'Synced');
       if(result.pushed||result.deleted)await this.api('/api/sync','POST',{});
+      let receiptPending=false;
+      if(config.delivery_receipts){
+        try { receiptPending=(await this.acknowledgeDeliveries())>0; } catch { receiptPending=true; }
+      }
+      this.setStatus(result.conflicts.length?`${result.conflicts.length} notes need attention`:receiptPending?'Synced (receipts pending)':'Synced');
       if(notify||result.conflicts.length)new Notice(`Semantic Engine: ${result.pushed} uploaded, ${result.pulled} downloaded, ${result.deleted} deleted. ${result.conflicts.length} notes need attention.`);
     }catch(e){this.setStatus('Offline or needs attention');if(notify)new Notice(e instanceof Error?e.message:'Sync failed.');}
-    finally{this.busy=false;}
+    finally{this.busy=false;if(this.rerun){this.rerun=false;this.schedule();}}
   }
   async showStatus() {
     const modal=new Modal(this.app);modal.titleEl.setText('Semantic Engine status');

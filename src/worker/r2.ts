@@ -10,6 +10,7 @@ const validId = (id: string) => /^[a-zA-Z0-9_-]{16,100}$/.test(id);
 const resultOf = (op: Operation) => ({operation_id:op.id,path:op.path,sha:op.sha,commit:op.commit,deleted:op.deleted,cloud_committed:true,delivery:'pending' as const});
 type Revision = { path: string; content: string | null; previous: string | null; at: string };
 const MANIFEST = 'vault/manifest.json';
+const ARCHIVE_BATCH = 100;
 const validSha = (sha: string) => /^[a-f0-9]{64}$/.test(sha);
 
 // Only the manifest publishes a revision. An interrupted or losing write can
@@ -17,9 +18,11 @@ const validSha = (sha: string) => /^[a-f0-9]{64}$/.test(sha);
 export class R2Vault {
   readonly excluded: string[];
   private bucket: R2Bucket;
-  constructor(env: Env) {
+  private inlineOpLimit: number;
+  constructor(env: Env, inlineOpLimit = 1000) {
     if (!env.VAULT_R2) throw new HttpError(503, 'R2 vault is not configured.');
     this.bucket = env.VAULT_R2;
+    this.inlineOpLimit = inlineOpLimit;
     this.excluded = (env.EXCLUDED_PREFIXES || '').split('\n').map(s => s.trim()).filter(Boolean);
   }
   allowed(path: string) {
@@ -59,18 +62,39 @@ export class R2Vault {
     if (!head || head.deleted) throw new HttpError(404, 'Note not found.');
     return {path, sha: head.sha, content: await this.blob(head.sha), commit: manifest.commit};
   }
+  private async findOperation(manifest: Manifest, id: string): Promise<{op: Operation; archived: boolean} | null> {
+    const inline = manifest.operations?.[id];
+    if (inline) return { op: inline, archived: false };
+    const object = await this.bucket.get('vault/operations/' + id + '.json');
+    if (!object) return null;
+    const op = await object.json<Operation>();
+    if (!op || op.id !== id || !validSha(op.sha) || !validSha(op.commit)) throw new HttpError(503, 'Invalid archived operation record.');
+    return { op, archived: true };
+  }
   private async change(path: string, content: string | null, expected: string | null, tracking?: {id:string; fingerprint:string}) {
     this.allowed(path);
     if (content !== null) validateMarkdown(content);
     if (expected !== null && !validSha(expected)) throw new HttpError(400, 'A valid expected revision is required.');
     const {manifest, etag} = await this.snapshot(), head = manifest.heads[path];
     if (tracking) {
-      const previous = manifest.operations?.[tracking.id];
-      if (previous) {
-        if (previous.fingerprint !== tracking.fingerprint) throw new HttpError(409, 'Operation ID was already used for different parameters.');
-        return {...resultOf(previous), replayed:true};
+      const found = await this.findOperation(manifest, tracking.id);
+      if (found) {
+        if (found.op.fingerprint !== tracking.fingerprint) throw new HttpError(409, 'Operation ID was already used for different parameters.');
+        return {...resultOf(found.op), replayed:true};
       }
-      if (Object.keys(manifest.operations || {}).length >= 10000) throw new HttpError(503, 'Operation log is full. Back up and migrate the log before accepting new AI writes.');
+      if (manifest.operations && Object.keys(manifest.operations).length >= this.inlineOpLimit) {
+        // Archive oldest superseded operations to immutable objects before committing the new manifest.
+        // Because these operations are already committed, an aborted manifest commit leaves them valid.
+        const superseded = Object.values(manifest.operations)
+          .filter(op => manifest.heads[op.path]?.sha !== op.sha)
+          .sort((a, b) => a.at.localeCompare(b.at))
+          .slice(0, ARCHIVE_BATCH);
+        for (const old of superseded) {
+          await this.bucket.put('vault/operations/' + old.id + '.json', JSON.stringify(old), { onlyIf: new Headers({ 'If-None-Match': '*' }) });
+          delete manifest.operations[old.id];
+        }
+        if (Object.keys(manifest.operations).length >= 10000) throw new HttpError(503, 'Operation log is full. Back up and migrate the log before accepting new AI writes.');
+      }
     }
     if ((head && !head.deleted ? head.sha : null) !== expected || (content === null && expected === null)) throw new HttpError(409, 'The note changed on another device. Refresh before editing.');
     if (content !== null && Object.entries(manifest.heads).some(([p,h]) => !h.deleted && p !== path && p.toLowerCase() === path.toLowerCase())) throw new HttpError(409, 'A note with this filename already exists (ignoring case).');
@@ -100,16 +124,17 @@ export class R2Vault {
     if (!validId(input.id)) throw new HttpError(400,'Use a unique operation ID of 16-100 letters, digits, underscores or hyphens.');
     const fingerprint = await digest(JSON.stringify([input.path,input.kind,input.expected,input.content ?? null,input.revision ?? null]));
     const {manifest} = await this.snapshot();
-    const prior = manifest.operations?.[input.id];
+    const prior = await this.findOperation(manifest, input.id);
     if (prior) {
-      if (prior.fingerprint !== fingerprint) throw new HttpError(409,'Operation ID was already used for different parameters.');
-      return {...resultOf(prior),replayed:true};
+      if (prior.op.fingerprint !== fingerprint) throw new HttpError(409,'Operation ID was already used for different parameters.');
+      return {...resultOf(prior.op),replayed:true};
     }
     let content = input.content ?? '';
     if (input.kind === 'append') {
-      const current = await this.read(input.path);
-      if (current.sha !== input.expected) throw new HttpError(409,'The note changed. Refresh before appending.');
-      content = current.content + content;
+      const head = manifest.heads[input.path];
+      if (!head || head.deleted) throw new HttpError(404,'Note not found.');
+      if (head.sha !== input.expected) throw new HttpError(409,'The note changed. Refresh before appending.');
+      content = (await this.blob(head.sha)) + content;
     }
     if (input.kind === 'restore') {
       // The target must belong to committed history of this exact path.
@@ -132,8 +157,9 @@ export class R2Vault {
   }
   async acknowledge(id:string,device:string,sha:string,status:'applied'|'conflict') {
     if (!validId(id)||!validId(device)||!validSha(sha)) throw new HttpError(400,'Invalid delivery receipt.');
-    const {manifest}=await this.snapshot(),op=manifest.operations?.[id];
-    if (!op) throw new HttpError(404,'Operation not found.');
+    const {manifest}=await this.snapshot(), found=await this.findOperation(manifest,id);
+    if (!found) throw new HttpError(404,'Operation not found.');
+    const op=found.op;
     this.allowed(op.path);
     if (op.sha!==sha) throw new HttpError(409,'Receipt revision does not match the operation.');
     // Receipts attest a device observation, not global replication.
@@ -143,8 +169,9 @@ export class R2Vault {
   }
   async operationStatus(id:string) {
     if (!validId(id)) throw new HttpError(400,'Invalid operation ID.');
-    const {manifest}=await this.snapshot(),op=manifest.operations?.[id];
-    if (!op) throw new HttpError(404,'Operation not found.');
+    const {manifest}=await this.snapshot(), found=await this.findOperation(manifest,id);
+    if (!found) throw new HttpError(404,'Operation not found.');
+    const op=found.op;
     this.allowed(op.path);
     const receipts=await this.bucket.list({prefix:'vault/receipts/'+id+'/',limit:100});
     const applied=new Set<string>(),conflicts=new Set<string>();
@@ -154,8 +181,9 @@ export class R2Vault {
       if (file==='conflict.json') conflicts.add(device);
     }
     const current=manifest.heads[op.path]?.sha===op.sha;
+    const conflictDevices=[...conflicts].filter(d=>!applied.has(d));
     const {fingerprint:_,...visible}=op;
-    return {...visible,cloud_committed:true,current,delivery:!current?'superseded':applied.size?'acknowledged':conflicts.size?'conflict':'pending',applied_devices:[...applied],conflict_devices:[...conflicts].filter(d=>!applied.has(d)),receipts_truncated:receipts.truncated};
+    return {...visible,cloud_committed:true,current,archived:found.archived,delivery:!current?'superseded':conflictDevices.length?'conflict':applied.size?'acknowledged':'pending',applied_devices:[...applied],conflict_devices:conflictDevices,receipts_truncated:receipts.truncated};
   }
   // Walk only committed history for the requested path. Never expose orphan
   // revisions from a failed concurrent write or an excluded note.

@@ -18,7 +18,38 @@ describe('cross-device sync state machine',()=>{
   it('preserves concurrent edits',async()=>{const f=fixture({'a.md':'mine'},{'a.md':'theirs'});await baseline(f);await f.run();expect(f.local.get('a.md')).toBe('mine');expect(f.remote.get('a.md')).toBe('theirs');});
   it('reconciles an acknowledged-lost upload by content equality',async()=>{const f=fixture({'a.md':'same edit'},{'a.md':'same edit'});await baseline(f);expect((await f.run()).conflicts).toEqual([]);expect(f.state.files['a.md'].sha).toBe(await f.revision('same edit'));expect(f.writes).toBe(0);});
   it('propagates an explicit delete with the original revision',async()=>{const f=fixture({},{'a.md':'base'});await baseline(f);f.state.deleted=['a.md'];await f.run();expect(f.remote.size).toBe(0);expect(f.state.deleted).toEqual([]);});
-  it('does not delete a remote edit after local deletion',async()=>{const f=fixture({},{'a.md':'remote edit'});await baseline(f);f.state.deleted=['a.md'];await f.run();expect(f.remote.get('a.md')).toBe('remote edit');expect(f.state.conflicts['a.md']).toContain('Deleted here');});
+  it('does not delete a remote edit after local deletion, saves cloud copy, and still processes unrelated deletions',async()=>{
+    const f=fixture({},{'a.md':'remote edit','b.md':'base-b'});
+    await baseline(f,'a.md','base');await baseline(f,'b.md','base-b');
+    f.state.deleted=['a.md','b.md'];
+    await f.run();
+    expect(f.remote.get('a.md')).toBe('remote edit');
+    expect(f.copies.get('a.md')).toBe('remote edit');
+    expect(f.state.conflicts['a.md']).toContain('Deleted here');
+    expect(f.remote.has('b.md')).toBe(false);
+  });
+  it('handles case-only renames without case-collision deadlock',async()=>{
+    const local=new Map([['Note.md','content']]), remote=new Map([['note.md','content']]), copies=new Map<string,string>();
+    const rev=(c:string)=>digest(c,'SHA-1');
+    const l:LocalVault={paths:async()=>[...local.keys()],read:async p=>local.get(p)??null,replace:async(p,c)=>{local.set(p,c);},trash:async p=>{local.delete(p);},conflict:async(p,c)=>{copies.set(p,c);}};
+    const r:RemoteVault={
+      list:async()=>Promise.all([...remote].map(async([path,content])=>({path,sha:await rev(content)}))),
+      read:async p=>({path:p,sha:await rev(remote.get(p)!),content:remote.get(p)!}),
+      write:async(p,c,sha)=>{
+        if([...remote.keys()].some(k=>k!==p&&k.toLowerCase()===p.toLowerCase())) throw new Error('A note with this filename already exists (ignoring case).');
+        const old=remote.get(p); if((old===undefined?null:await rev(old))!==sha) throw new Error('conflict');
+        remote.set(p,c); return {path:p,sha:await rev(c)};
+      },
+      remove:async(p,sha)=>{if(await rev(remote.get(p)!)!==sha) throw new Error('conflict'); remote.delete(p);},
+    };
+    const state=emptyState();
+    state.files['note.md']={sha:await rev('content'),hash:await digest('content')};
+    state.deleted=['note.md'];
+    const res=await syncVault(l,r,state,async()=>{});
+    expect(res.conflicts).toEqual([]);
+    expect([...remote.keys()]).toEqual(['Note.md']);
+    expect(state.deleted).toEqual([]);
+  });
   it('restores missing local files without an observed delete event',async()=>{const f=fixture({},{'a.md':'base'});await baseline(f);await f.run();expect(f.local.get('a.md')).toBe('base');});
   it('moves remote deletions to local trash, but keeps unsynced edits',async()=>{const f=fixture({'a.md':'base'},{});await baseline(f);await f.run();expect(f.trash.get('a.md')).toBe('base');const g=fixture({'a.md':'new edit'},{});await baseline(g);await g.run();expect(g.local.get('a.md')).toBe('new edit');expect(g.remote.size).toBe(0);});
   it('keeps the source of a rename when the new upload fails',async()=>{const f=fixture({'renamed.md':'base'},{'a.md':'base'});await baseline(f);f.state.deleted=['a.md'];f.failWrites();await f.run();expect(f.remote.get('a.md')).toBe('base');});
