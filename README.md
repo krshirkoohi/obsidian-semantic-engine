@@ -31,7 +31,7 @@ The code repository and each owner's private vault are separate. R2 or GitHub ho
 | Feature | Behaviour |
 |---|---|
 | Sync | Markdown creates, edits, deletes and file/folder renames; local changes survive offline periods. |
-| Conflicts | Keeps the local note and saves the remote copy. Does not guess which edit wins. |
+| Conflicts | Keeps the local note and saves the remote copy when both differ. Does not guess which edit wins. |
 | Search | Workers AI embeddings plus D1 FTS5, combined by reciprocal rank fusion. |
 | Structure | YAML properties, tags, aliases, headings, source lines, wikilinks, Markdown links and backlinks. |
 | Dates | Explicit `date: YYYY-MM-DD` or daily-note filename, not file modification time. |
@@ -45,7 +45,7 @@ The code repository and each owner's private vault are separate. R2 or GitHub ho
 - **Markdown only.** Attachments, Canvas files, hidden folders and application settings do not sync.
 - Mobile sync runs while Obsidian is open. Cloudflare remains available when devices sleep.
 - Use one sync system for these notes. Other services rewriting the same files can cause conflicts.
-- An empty new device downloads notes; it never requests deletion of the remote vault.
+- An empty new device downloads notes; it never requests deletion of the remote vault. In the reliability candidate, a known local note missing from the cloud is retained for explicit review, not automatically trashed.
 - Deletions made while this plugin is closed are not observed and are restored from the cloud vault. Delete again with the plugin active to propagate them.
 - Search is eventually consistent. `get_note` reads the current source; `sync_status` reports indexed coverage.
 - Protective limits are 5,000 notes and 256 KiB per note. These are limits, not performance guarantees. Provider quotas still apply.
@@ -67,3 +67,5 @@ The plugin uses Obsidian's vault API and `requestUrl`. It does not use Node.js, 
 The design adapts [Tana Semantic Engine](https://github.com/krshirkoohi/tana-context-mask)'s semantic-plus-graph approach to Markdown and revision-aware cloud storage. This implementation is written for Obsidian and does not call Tana.
 
 Licensed under [MIT](LICENSE).
+
+Reliability candidate: see [audit and backup procedure](docs/RELIABILITY-AUDIT.md). These changes are not deployed.
