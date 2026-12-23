@@ -1,7 +1,7 @@
 {
   "id": "semantic-engine",
   "name": "Semantic Engine",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "minAppVersion": "1.8.0",
   "description": "Sync Markdown notes with a private cloud vault and connect AI assistants through MCP.",
   "author": "Kavia Shirkoohi",

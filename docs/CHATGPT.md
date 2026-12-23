@@ -39,6 +39,6 @@ Use the Semantic Engine for questions about this vault. Search, then fetch relev
 
 ## Acceptance checks
 
-Find the unique sentence from your installation test note. Open its citation and Obsidian link. Check linked notes against their actual wikilinks. Confirm a read-only connection has no write/delete tools. If writes were enabled, create a harmless note and check the GitHub commit and Obsidian sync.
+Find the unique sentence from your installation test note. Open its citation and Obsidian link. Check linked notes against their actual wikilinks. Confirm a read-only connection has no write/delete tools. If writes were enabled, create a harmless note and check the current source revision and Obsidian sync.
 
 Official references, checked 4 October 2026: [authentication](https://developers.openai.com/plugins/build/auth), [packaging](https://developers.openai.com/plugins/build/plugins), [connection quickstart](https://developers.openai.com/plugins/quickstart).

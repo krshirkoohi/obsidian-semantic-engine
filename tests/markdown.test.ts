@@ -3,9 +3,9 @@ import { parseNote, resolveLink, validDate } from '../src/worker/markdown';
 import { notePath, included, toBase64, fromBase64, validateMarkdown } from '../src/shared';
 describe('Markdown and path boundaries',()=>{
   it('round-trips Unicode and preserves note structure',async()=>{
-    const source='---\ntitle: Café\naliases: [Coffee]\ntags: [food, daily]\ndate: 2026-10-04\nstatus: done\n---\n# Supper\nDinner with [[People/Kourosh|K]] and [ideas](../Ideas.md). #cooking\n## Plan\n- [ ] Buy lemons ^task-1';
+    const source='---\ntitle: Café\naliases: [Coffee]\ntags: [food, daily]\ndate: 2026-10-04\nstatus: done\n---\n# Supper\nDinner with [[People/Example Person|K]] and [ideas](../Ideas.md). #cooking\n## Plan\n- [ ] Buy lemons ^task-1';
     const p=await parseNote('Days/2026-10-04.md','a'.repeat(40),source);
-    expect(p.title).toBe('Café');expect(p.tags).toContain('cooking');expect(p.aliases).toEqual(['Coffee']);expect(p.properties.status).toBe('done');expect(p.dateSource).toBe('frontmatter.date');expect(p.links).toContain('People/Kourosh');expect(p.chunks[1].lineStart).toBe(10);expect(p.chunks.map(c=>c.content).join('\n')).toContain('^task-1');
+    expect(p.title).toBe('Café');expect(p.tags).toContain('cooking');expect(p.aliases).toEqual(['Coffee']);expect(p.properties.status).toBe('done');expect(p.dateSource).toBe('frontmatter.date');expect(p.links).toContain('People/Example Person');expect(p.chunks[1].lineStart).toBe(10);expect(p.chunks.map(c=>c.content).join('\n')).toContain('^task-1');
     expect(fromBase64(toBase64('中文 👩🏽‍💻 Café'))).toBe('中文 👩🏽‍💻 Café');
   });
   it('ignores links, headings and tags inside code',async()=>{

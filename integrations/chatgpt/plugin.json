@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "obsidian-semantic-engine",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Search an Obsidian vault by meaning, follow note links and read current vault revisions through an authenticated Cloudflare mirror.",
   "author": {"name": "Kavia Shirkoohi", "url": "https://github.com/krshirkoohi"},
   "homepage": "https://github.com/krshirkoohi/obsidian-semantic-engine",

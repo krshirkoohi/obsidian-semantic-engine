@@ -43,7 +43,7 @@ export default {
       if (!env.PUBLIC_URL || !env.OWNER_PASSWORD || env.OWNER_PASSWORD.length<32 || !env.SYNC_TOKEN || env.SYNC_TOKEN.length<32) throw new HttpError(503,'Deployment is not configured.');
       const origin = endpoint(env.PUBLIC_URL), url = new URL(request.url);
       if (url.origin !== origin) throw new HttpError(421,'Use the configured server origin.');
-      if (url.pathname === '/health' && request.method === 'GET') return Response.json({service:'obsidian-semantic-engine',version:'0.2.0',configured:true});
+      if (url.pathname === '/health' && request.method === 'GET') return Response.json({service:'obsidian-semantic-engine',version:'0.2.1',configured:true});
       if (request.headers.has('Origin') && request.headers.get('Origin') !== origin && request.headers.get('Origin') !== 'https://chatgpt.com') throw new HttpError(403,'Origin is not allowed.');
       // Read with an explicit limit, including requests that omit Content-Length.
       if (request.body) {
@@ -65,8 +65,11 @@ export default {
       response=Response.json({error:e instanceof HttpError?e.message:e instanceof z.ZodError?'Invalid request parameters.':'Request failed. Check server configuration and retry.'},{status:e instanceof HttpError?e.status:e instanceof z.ZodError||e instanceof SyntaxError?400:500});
     }
     const safe=new Response(response.body,response);
-    safe.headers.set('Cache-Control','no-store');safe.headers.set('X-Content-Type-Options','nosniff');safe.headers.set('Referrer-Policy','no-referrer');safe.headers.set('X-Frame-Options','DENY');
-    safe.headers.set('Content-Security-Policy',"default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
+    safe.headers.set('Cache-Control','no-store');safe.headers.set('X-Content-Type-Options','nosniff');// Chromium sends Origin: null for form POSTs under no-referrer. Keep
+    // consent's same-origin POST usable without leaking a referrer to clients.
+    const consentPage = request.method === 'GET' && new URL(request.url).pathname === '/authorize' && safe.headers.get('Content-Type')?.startsWith('text/html');
+    safe.headers.set('Referrer-Policy',consentPage ? 'same-origin' : 'no-referrer');safe.headers.set('X-Frame-Options','DENY');
+    if (!consentPage) safe.headers.set('Content-Security-Policy',"default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
     return safe;
   },
   async scheduled(_event: ScheduledController,env: Env,ctx: ExecutionContext) {

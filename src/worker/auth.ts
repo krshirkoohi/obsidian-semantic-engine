@@ -15,7 +15,7 @@ function page(details: ConsentDescription, handle: string, writes: boolean, r2: 
 <body><main><h1>Connect your notes</h1><p><strong>${e(details.clientName)}</strong> requests access to this vault.</p>
 <p>${details.clientDomain ? 'Client domain: ' + e(details.clientDomain) : 'This client name is self-registered and is not verified.'}</p>
 <p>Access returns to <strong>${e(details.redirectHost)}</strong>.</p>${details.redirectIsLoopback ? '<p>This connects an app on your computer. Continue only if you started this connection.</p>' : ''}
-<form method="post"><input type="hidden" name="handle" value="${e(handle)}">
+<form method="post" action="/authorize"><input type="hidden" name="handle" value="${e(handle)}">
 <p><label>Owner connection password<br><input name="password" type="password" required autocomplete="current-password" size="40"></label></p>
 <p><label><input type="checkbox" checked disabled> Read and search notes</label></p>
 ${writes ? '<p><label><input type="checkbox" name="write" value="yes"> Allow note creation, editing and deletion</label></p>' : ''}
@@ -31,6 +31,11 @@ export async function authorise(request: Request, env: Env): Promise<Response> {
       const consent = await oauth.beginConsent(auth);
       consent.headers.set('Content-Type', 'text/html; charset=utf-8');
       consent.headers.set('Cache-Control', 'no-store');
+      // Chromium also applies form-action to redirects after a form POST.
+      // Only the SDK-validated client's exact callback origin may receive it.
+      const callback = new URL(details.redirectUri);
+      consent.headers.set('Content-Security-Policy',
+        "default-src 'none'; form-action 'self' " + callback.origin + "; frame-ancestors 'none'; base-uri 'none'");
       return new Response(page(details, consent.handle, env.ENABLE_CHATGPT_WRITES === 'true', env.STORAGE_BACKEND === 'r2'), { headers: consent.headers });
     }
     if (request.method !== 'POST') throw new HttpError(405, 'Method not allowed.');
@@ -40,7 +45,11 @@ export async function authorise(request: Request, env: Env): Promise<Response> {
       const denied = await oauth.denyConsent(request, handle);
       return new Response(null, { status: 302, headers: denied.headers });
     }
-    if (!await secretMatches(String(form.get('password') || ''), env.OWNER_PASSWORD)) throw new HttpError(401, 'Incorrect connection password.');
+    // Generated owner passwords have no surrounding whitespace. Tolerate a
+    // newline copied from the private installation file, not internal changes.
+    const password = String(form.get('password') || '');
+    const candidate = env.OWNER_PASSWORD === env.OWNER_PASSWORD.trim() ? password.trim() : password;
+    if (!await secretMatches(candidate, env.OWNER_PASSWORD)) throw new HttpError(401, 'Incorrect connection password.');
     const scopes = ['notes:read', 'offline_access'];
     if (form.get('write') === 'yes' && env.ENABLE_CHATGPT_WRITES === 'true') scopes.push('notes:write');
     const approved = await oauth.approveConsent(request, handle, { scope: scopes });
@@ -48,7 +57,17 @@ export async function authorise(request: Request, env: Env): Promise<Response> {
     approved.headers.set('Location', redirectTo);
     return new Response(null, { status: 302, headers: approved.headers });
   } catch (e) {
-    if (e instanceof AuthorizationError || e instanceof CimdFetchError) return Response.json({ error: 'The connection request is invalid, expired or already used. Start the connection again.' }, { status: 400 });
+    if (e instanceof AuthorizationError) {
+      // Never disclose handles, cookies, credentials, or raw SDK messages.
+      const message = e.message;
+      const error = message.includes('not started in this browser') || message.includes('different browser session')
+        ? 'The browser consent cookie is missing or does not match. Start the connection again in the same browser.'
+        : message.includes('expired or was already used')
+          ? 'The consent session expired or was already used. Start the connection again.'
+          : 'The connection request is invalid. Start the connection again.';
+      return Response.json({ error }, { status: 400 });
+    }
+    if (e instanceof CimdFetchError) return Response.json({ error: 'The OAuth client metadata could not be verified. Start the connection again.' }, { status: 400 });
     throw e;
   }
 }
