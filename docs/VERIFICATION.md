@@ -9,6 +9,16 @@
 
 ---
 
+## Live acceptance (23 December 2026)
+
+- Deployed a separate Cloudflare R2 vault with the Worker, D1, KV, Vectorize, Workers AI and SQLite Durable Object bindings.
+- Unauthenticated device and MCP requests rejected with HTTP 401.
+- Synthetic Markdown round trip, live semantic retrieval using a paraphrased query, two independent OAuth clients, cross-client reads and edits, stale revision rejection, reindexing, deletion and restoration passed.
+- After cleanup the current vault and search index contained no synthetic active notes, no stale search results and zero index errors. Immutable synthetic revision history remains.
+- Native Codex CLI registered the server and completed DCR/PKCE OAuth login in an isolated configuration. No model inference test was run.
+- Private ChatGPT plugin package created with OAuth metadata. Account-level connection and real Claude/Obsidian device tests remain.
+- No paid Workers plan upgrade or personal vault access. R2 subscription activation was authorised by the owner. Account billing visibility was unavailable; ongoing usage must stay within included allowances.
+
 ## Historical version 0.1.0
 
 Date: 4 October 2026. Target: version 0.1.0.

@@ -9,7 +9,7 @@ export async function secretMatches(value: string, expected: string): Promise<bo
   return diff === 0;
 }
 export const escapeHtml = (text: string) => text.replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
-function page(details: ConsentDescription, handle: string, writes: boolean): string {
+function page(details: ConsentDescription, handle: string, writes: boolean, r2: boolean): string {
   const e = escapeHtml;
   return `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Connect Semantic Engine</title>
 <body><main><h1>Connect your notes</h1><p><strong>${e(details.clientName)}</strong> requests access to this vault.</p>
@@ -19,7 +19,7 @@ function page(details: ConsentDescription, handle: string, writes: boolean): str
 <p><label>Owner connection password<br><input name="password" type="password" required autocomplete="current-password" size="40"></label></p>
 <p><label><input type="checkbox" checked disabled> Read and search notes</label></p>
 ${writes ? '<p><label><input type="checkbox" name="write" value="yes"> Allow note creation, editing and deletion</label></p>' : ''}
-<p>ChatGPT receives the notes returned by tools. GitHub stores note history. Cloudflare stores the search mirror and processes embeddings.</p>
+<p>The connected AI client receives the notes returned by tools. ${r2 ? "Cloudflare R2 stores note history." : "GitHub stores note history."} Cloudflare stores the search mirror and processes embeddings.</p>
 <button name="decision" value="approve">Connect</button> <button name="decision" value="deny" formnovalidate>Cancel</button></form></main></body></html>`;
 }
 export async function authorise(request: Request, env: Env): Promise<Response> {
@@ -31,7 +31,7 @@ export async function authorise(request: Request, env: Env): Promise<Response> {
       const consent = await oauth.beginConsent(auth);
       consent.headers.set('Content-Type', 'text/html; charset=utf-8');
       consent.headers.set('Cache-Control', 'no-store');
-      return new Response(page(details, consent.handle, env.ENABLE_CHATGPT_WRITES === 'true'), { headers: consent.headers });
+      return new Response(page(details, consent.handle, env.ENABLE_CHATGPT_WRITES === 'true', env.STORAGE_BACKEND === 'r2'), { headers: consent.headers });
     }
     if (request.method !== 'POST') throw new HttpError(405, 'Method not allowed.');
     if (request.headers.get('Origin') !== env.PUBLIC_URL) throw new HttpError(403, 'Invalid form origin.');
