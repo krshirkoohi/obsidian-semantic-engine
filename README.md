@@ -67,3 +67,7 @@ The plugin uses Obsidian's vault API and `requestUrl`. It does not use Node.js, 
 The design adapts [Tana Semantic Engine](https://github.com/krshirkoohi/tana-context-mask)'s semantic-plus-graph approach to Markdown and revision-aware cloud storage. This implementation is written for Obsidian and does not call Tana.
 
 Licensed under [MIT](LICENSE).
+
+### Tracked AI writes (R2)
+
+See [write delivery and recovery](docs/WRITE-DELIVERY.md) for idempotent MCP writes, device receipts, and deployment checks.

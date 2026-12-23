@@ -23,7 +23,7 @@ export async function syncVault(local:LocalVault, remote:RemoteVault, state:Sync
   const remoteMap=new Map(remoteNotes.map(n=>[n.path,n]));
   const paths=new Set([...(await local.paths()).filter(p=>included(p,excluded)),...remoteMap.keys(),...Object.keys(state.files).filter(p=>included(p,excluded))]);
   const deletions:{path:string;sha:string}[]=[];
-  let pulled=0,pushed=0,deleted=0;
+  let pulled=0,pushed=0,deleted=0,blockDeletes=false;
   const failures:string[]=[];
   for (const path of [...paths].sort()) {
     try {
@@ -33,7 +33,12 @@ export async function syncVault(local:LocalVault, remote:RemoteVault, state:Sync
       if(text===null&&!r) {delete state.files[path];delete state.conflicts[path];state.deleted=state.deleted.filter(p=>p!==path);await checkpoint();continue;}
       if(text===null&&r) {
         if(base&&state.deleted.includes(path)) {
-          if(r.sha!==base.sha) {state.conflicts[path]='Deleted here, edited in the cloud. Restore or resolve this note before deleting it.';failures.push(path);await checkpoint();continue;}
+          if(r.sha!==base.sha) {
+            const fresh=await remote.read(path);
+            await local.conflict(path,fresh.content,fresh.sha);
+            state.conflicts[path]='Deleted here, edited in the cloud. Cloud copy saved in Semantic Engine Conflicts; restore or resolve before deleting.';
+            failures.push(path);await checkpoint();continue;
+          }
           deletions.push({path,sha:base.sha});continue;
         }
         const fresh=await remote.read(path);
@@ -44,6 +49,19 @@ export async function syncVault(local:LocalVault, remote:RemoteVault, state:Sync
         if(base) {
           if(hash===base.hash) {await local.trash(path,text);delete state.files[path];delete state.conflicts[path];deleted++;await checkpoint();continue;}
           state.conflicts[path]='Edited here, deleted in the cloud. Choose which version to keep.';failures.push(path);await checkpoint();continue;
+        }
+        // Handle case-only rename on case-insensitive filesystems (macOS/iOS APFS):
+        // remove the unchanged case-variant source first so the server does not reject with 409.
+        const caseSource=state.deleted.find(old=>old!==path&&old.toLowerCase()===path.toLowerCase());
+        if(caseSource) {
+          const oldBase=state.files[caseSource], oldRemote=remoteMap.get(caseSource);
+          if(oldBase&&oldRemote&&oldRemote.sha===oldBase.sha&&await local.read(caseSource)===null) {
+            await remote.remove(caseSource,oldBase.sha);
+            remoteMap.delete(caseSource);
+            delete state.files[caseSource];delete state.conflicts[caseSource];
+            state.deleted=state.deleted.filter(p=>p!==caseSource);
+            deleted++;await checkpoint();
+          }
         }
         const written=await remote.write(path,text,null);
         state.files[path]={sha:written.sha,hash:hash!};delete state.conflicts[path];pushed++;await checkpoint();continue;
@@ -61,14 +79,24 @@ export async function syncVault(local:LocalVault, remote:RemoteVault, state:Sync
         await local.conflict(path,fresh.content,fresh.sha);
         state.conflicts[path]='Both copies differ. Your note is unchanged; the cloud copy is in Semantic Engine Conflicts.';failures.push(path);await checkpoint();
       }
-    } catch(e) {failures.push(path);state.conflicts[path]=e instanceof Error?e.message:'Sync failed; changes kept locally.';await checkpoint();}
+    } catch(e) {blockDeletes=true;failures.push(path);state.conflicts[path]=e instanceof Error?e.message:'Sync failed; changes kept locally.';await checkpoint();}
   }
   // Finish uploads before deletions: a failed rename upload must not delete the source.
-  if(!failures.length) for(const item of deletions) {
+  if(!blockDeletes) for(const item of deletions) {
     try {
       if(await local.read(item.path)!==null) continue;
       await remote.remove(item.path,item.sha);delete state.files[item.path];delete state.conflicts[item.path];state.deleted=state.deleted.filter(p=>p!==item.path);deleted++;await checkpoint();
     } catch(e) {failures.push(item.path);state.conflicts[item.path]=e instanceof Error?e.message:'Delete failed.';await checkpoint();}
   }
   return {pulled,pushed,deleted,conflicts:[...new Set(failures)]};
+}
+
+// A receipt must describe a verified local copy, not simply a successful HTTP read.
+// Superseded revisions need not be applied; the next sync always reads the live head.
+export type Delivery = {id:string;path:string;sha:string;deleted:boolean};
+export async function deliveryReceipt(local:LocalVault,state:SyncState,item:Delivery):Promise<'applied'|'conflict'|null> {
+  if (state.conflicts[item.path]) return 'conflict';
+  const text=await local.read(item.path),base=state.files[item.path];
+  if (item.deleted) return text===null&&!base?'applied':null;
+  return text!==null&&base?.sha===item.sha&&base.hash===await digest(text)?'applied':null;
 }

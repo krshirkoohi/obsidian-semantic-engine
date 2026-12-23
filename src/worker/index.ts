@@ -4,7 +4,7 @@ import { endpoint, HttpError, MAX_NOTE_BYTES } from '../shared';
 import { authorise, rateLimit, secretMatches } from './auth';
 import { R2Vault } from './r2';
 import { openVault } from './vault';
-import { deleteSchema, handleMcp, requestSync, writeSchema } from './mcp';
+import { deleteSchema, handleMcp, requestSync, writeSchema, operationIdSchema } from './mcp';
 import { mirrorStatus } from './mirror';
 import { searchNotes, searchSchema } from './search';
 import type { Env } from './types';
@@ -15,9 +15,21 @@ async function routes(request: Request, env: Env, ctx: ExecutionContext): Promis
   if (path === '/' && request.method === 'GET') return new Response('Obsidian Semantic Engine. Private cloud notes, searchable through authenticated MCP at /mcp. See https://github.com/krshirkoohi/obsidian-semantic-engine for installation and privacy details.', {headers:{'Content-Type':'text/plain; charset=utf-8'}});
   if (!path.startsWith('/api/')) return new Response('Not found',{status:404});
   if (!await secretMatches(request.headers.get('Authorization')?.replace(/^Bearer /,'') || '',env.SYNC_TOKEN)) throw new HttpError(401,'A valid device sync token is required.');
-  if (path === '/api/config' && request.method === 'GET') return Response.json({backend:env.STORAGE_BACKEND || 'github',repository:env.GITHUB_REPOSITORY,branch:env.GITHUB_BRANCH,excluded_prefixes:openVault(env).excluded,vault_name:env.VAULT_NAME});
+  if (path === '/api/config' && request.method === 'GET') return Response.json({backend:env.STORAGE_BACKEND || 'github',repository:env.GITHUB_REPOSITORY,branch:env.GITHUB_BRANCH,excluded_prefixes:openVault(env).excluded,vault_name:env.VAULT_NAME,delivery_receipts:env.STORAGE_BACKEND==='r2'});
   if (path === '/api/notes' && request.method === 'GET') return Response.json(await openVault(env).list());
   if (path === '/api/note' && request.method === 'GET') return Response.json(await openVault(env).read(url.searchParams.get('path') || ''));
+  if (path === '/api/deliveries' && request.method === 'GET') {
+    const vault=openVault(env);
+    if (!(vault instanceof R2Vault)) throw new HttpError(400,'Delivery receipts require R2.');
+    const offset=z.coerce.number().int().min(0).parse(url.searchParams.get('offset') || 0);
+    return Response.json(await vault.deliveryQueue(offset));
+  }
+  if (path === '/api/ack' && request.method === 'POST') {
+    const vault=openVault(env);
+    if (!(vault instanceof R2Vault)) throw new HttpError(400,'Delivery receipts require R2.');
+    const body=z.object({operation_id:operationIdSchema,device_id:operationIdSchema,sha:z.string().regex(/^[a-f0-9]{64}$/),status:z.enum(['applied','conflict'])}).parse(await request.json());
+    return Response.json(await vault.acknowledge(body.operation_id,body.device_id,body.sha,body.status));
+  }
   if (path === '/api/history' && request.method === 'GET') {
     const vault = openVault(env);
     if (!(vault instanceof R2Vault)) throw new HttpError(400,'Use GitHub history for this backend.');
@@ -43,7 +55,7 @@ export default {
       if (!env.PUBLIC_URL || !env.OWNER_PASSWORD || env.OWNER_PASSWORD.length<32 || !env.SYNC_TOKEN || env.SYNC_TOKEN.length<32) throw new HttpError(503,'Deployment is not configured.');
       const origin = endpoint(env.PUBLIC_URL), url = new URL(request.url);
       if (url.origin !== origin) throw new HttpError(421,'Use the configured server origin.');
-      if (url.pathname === '/health' && request.method === 'GET') return Response.json({service:'obsidian-semantic-engine',version:'0.2.1',configured:true});
+      if (url.pathname === '/health' && request.method === 'GET') return Response.json({service:'obsidian-semantic-engine',version:'0.3.0',configured:true});
       if (request.headers.has('Origin') && request.headers.get('Origin') !== origin && request.headers.get('Origin') !== 'https://chatgpt.com') throw new HttpError(403,'Origin is not allowed.');
       // Read with an explicit limit, including requests that omit Content-Length.
       if (request.body) {
