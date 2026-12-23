@@ -1,4 +1,4 @@
-import { digest, included, type BaseNote, type NoteContent, type RemoteNote } from '../shared';
+import { CONFLICT_FOLDER, digest, included, type BaseNote, type NoteContent, type RemoteNote } from '../shared';
 export interface LocalVault {
   paths(): Promise<string[]>;
   read(path: string): Promise<string | null>;
@@ -99,4 +99,12 @@ export async function deliveryReceipt(local:LocalVault,state:SyncState,item:Deli
   const text=await local.read(item.path),base=state.files[item.path];
   if (item.deleted) return text===null&&!base?'applied':null;
   return text!==null&&base?.sha===item.sha&&base.hash===await digest(text)?'applied':null;
+}
+
+export function conflictSourcePath(path: string): string | null {
+  const prefix = CONFLICT_FOLDER + '/';
+  if (!path.startsWith(prefix)) return null;
+  const rest = path.slice(prefix.length);
+  const match = rest.match(/^(.*)\.remote-[a-f0-9]{12}\.md$/i);
+  return match ? match[1] + '.md' : null;
 }

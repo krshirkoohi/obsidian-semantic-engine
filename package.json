@@ -1,6 +1,6 @@
 {
   "name": "obsidian-semantic-engine",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "private": true,
   "type": "module",
   "engines": {
@@ -16,7 +16,8 @@
     "package": "node scripts/package.mjs",
     "smoke": "node scripts/smoke.mjs",
     "configure:chatgpt": "node scripts/configure-chatgpt.mjs",
-    "recover": "node scripts/recover.mjs"
+    "recover": "node scripts/recover.mjs",
+    "backup": "node scripts/backup.mjs"
   },
   "dependencies": {
     "@cloudflare/workers-oauth-provider": "1.2.1",

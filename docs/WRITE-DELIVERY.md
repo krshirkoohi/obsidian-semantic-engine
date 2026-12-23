@@ -12,11 +12,12 @@ intermediate revision to obtain the latest note.
 
 With the existing explicit write OAuth grant enabled, R2 MCP exposes
 `write_note`, `append_note`, `delete_note`, `restore_revision`,
-`list_note_revisions`, and `get_write_status`. Supply a unique operation ID and
-reuse exactly the same ID and parameters if the response is lost. Existing
-write/delete callers may omit the ID for compatibility, but cannot safely retry
-an unknown outcome without first reading the live revision. Append uses exact
-text (include any necessary newline) rather than fuzzy matching.
+`list_note_revisions`, `get_note_revision`, and `get_write_status`. Supply a
+unique operation ID and reuse exactly the same ID and parameters if the
+response is lost. Existing write/delete callers may omit the ID for
+compatibility, but cannot safely retry an unknown outcome without first reading
+the live revision. Append uses exact text (include any necessary newline) rather
+than fuzzy matching.
 
 A stale expected revision rejects the write. A simultaneous manifest commit can
 also return 409; inspect the current revision before retrying. Restoration only

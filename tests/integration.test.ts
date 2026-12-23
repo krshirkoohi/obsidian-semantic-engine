@@ -60,8 +60,10 @@ describe('Cloudflare workerd, D1, KV, OAuth and MCP integration',()=>{
     const second=await h.sync();expect(second.processed).toBe(0);
   });
   it('performs hybrid retrieval with citations, date and tag filters',async()=>{
-    const response=await h.api('/api/search','POST',{query:'evening meal',tag:'food',date_from:'2026-10-01',date_to:'2026-10-31'}),data=await response.json() as any;
+    const response=await h.api('/api/search','POST',{query:'evening meal',tag:'FOOD',date_from:'2026-10-01',date_to:'2026-10-31'}),data=await response.json() as any;
     expect(response.status).toBe(200);expect(data.results[0].id).toBe('Days/2026-10-04.md');expect(data.results[0].matched_by).toContain('semantic');expect(data.results[0].url).toContain('/blob/');expect(data.results[0].obsidian_url).toContain('obsidian://open');
+    const prefixRes=await h.api('/api/search','POST',{query:'chick'}),prefixData=await prefixRes.json() as any;
+    expect(prefixData.results[0].id).toBe('Days/2026-10-04.md');expect(prefixData.results[0].matched_by).toContain('keyword');
     const invalid=await h.api('/api/search','POST',{query:'food',date_from:'2026-02-30'});expect(invalid.status).toBe(400);
   });
   it('uses lexical fallback during an embedding outage and reports it',async()=>{
@@ -232,8 +234,14 @@ describe('R2 vault with real local R2, OAuth, sync and indexing',()=>{
     await h.sync();
     expect((await call('get_write_status',{operation_id:args.operation_id})).index_state).toBe('indexed');
     expect((await call('list_note_revisions',{path:'Tracked.md'})).versions).toHaveLength(2);
+    const rev1=await call('get_note_revision',{path:'Tracked.md',revision:created.sha});
+    expect(rev1.text).toBe('base');expect(rev1.deleted).toBe(false);
+    const crossPath=await rpc(writer.access_token,'tools/call',{name:'get_note_revision',arguments:{path:'Ideas.md',revision:created.sha}});
+    expect(crossPath.body.result.isError).toBe(true);
     const deleted=await call('delete_note',{path:'Tracked.md',expected_sha:edited.sha,operation_id:'tracked-delete-00001'});
     expect(deleted.deleted).toBe(true);
+    const delRev=await call('get_note_revision',{path:'Tracked.md',revision:deleted.sha});
+    expect(delRev.deleted).toBe(true);expect(delRev.text).toBeNull();
     await call('restore_revision',{path:'Tracked.md',revision:created.sha,expected_sha:null,operation_id:'tracked-restore-0001'});
     expect((await call('get_note',{path:'Tracked.md'})).text).toBe('base');
     expect((await call('get_write_status',{operation_id:args.operation_id})).delivery).toBe('superseded');

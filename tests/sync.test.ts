@@ -1,6 +1,6 @@
 import { describe,it,expect } from 'vitest';
 import { digest } from '../src/shared';
-import { emptyState,syncVault,type LocalVault,type RemoteVault,type SyncState } from '../src/plugin/sync';
+import { conflictSourcePath,emptyState,syncVault,type LocalVault,type RemoteVault,type SyncState } from '../src/plugin/sync';
 function fixture(localFiles:Record<string,string>, remoteFiles:Record<string,string>) {
   const local=new Map(Object.entries(localFiles)),remote=new Map(Object.entries(remoteFiles)),copies=new Map<string,string>(),trash=new Map<string,string>();
   const revision=(content:string)=>digest(content,'SHA-1');let writes=0;let failWrites=false;let failList=false;let onRead:(()=>void)|undefined;
@@ -56,4 +56,10 @@ describe('cross-device sync state machine',()=>{
   it('does not overwrite a local edit made while downloading',async()=>{const f=fixture({'a.md':'base'},{'a.md':'remote'});await baseline(f);f.onPull(()=>f.local.set('a.md','typing now'));await f.run();expect(f.local.get('a.md')).toBe('typing now');});
   it('leaves notes and baselines intact offline',async()=>{const f=fixture({'a.md':'mine'},{'a.md':'base'});await baseline(f);const before=structuredClone(f.state);f.offline();await expect(f.run()).rejects.toThrow('offline');expect(f.state).toEqual(before);expect(f.local.get('a.md')).toBe('mine');});
   it('never uploads settings, conflict copies or non-Markdown data',async()=>{const f=fixture({'.obsidian/token.md':'secret','Semantic Engine Conflicts/x.md':'remote','image.png':'binary','a.md':'note'},{});await f.run();expect([...f.remote.keys()]).toEqual(['a.md']);});
+  it('maps conflict copy paths back to their source notes',()=>{
+    expect(conflictSourcePath('Semantic Engine Conflicts/Folder/My Note.remote-0123456789ab.md')).toBe('Folder/My Note.md');
+    expect(conflictSourcePath('Semantic Engine Conflicts/Daily.remote-abcdef012345.md')).toBe('Daily.md');
+    expect(conflictSourcePath('Daily.md')).toBeNull();
+    expect(conflictSourcePath('Semantic Engine Conflicts/random.md')).toBeNull();
+  });
 });

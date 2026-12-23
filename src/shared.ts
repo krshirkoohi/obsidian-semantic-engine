@@ -1,3 +1,4 @@
+export const APP_VERSION = '0.3.1';
 export const MAX_NOTE_BYTES = 256 * 1024;
 export const CONFLICT_FOLDER = 'Semantic Engine Conflicts';
 export class HttpError extends Error {

@@ -200,4 +200,20 @@ export class R2Vault {
     }
     return {path, versions, truncated: sha !== null};
   }
+  async readRevision(path: string, targetSha: string) {
+    this.allowed(path);
+    if (!validSha(targetSha)) throw new HttpError(400, 'Invalid revision.');
+    const {manifest} = await this.snapshot();
+    let sha: string | null = manifest.heads[path]?.sha ?? null;
+    for (let count = 0; sha && count < 100; count++) {
+      const revision = await this.revision(sha);
+      if (revision.path !== path) throw new HttpError(503, 'Invalid history chain.');
+      if (sha === targetSha) {
+        if (revision.content !== null) validateMarkdown(revision.content);
+        return {path, sha, at: revision.at, deleted: revision.content === null, content: revision.content};
+      }
+      sha = revision.previous;
+    }
+    throw new HttpError(404, 'Revision is not among the 100 most recent committed versions of this note.');
+  }
 }

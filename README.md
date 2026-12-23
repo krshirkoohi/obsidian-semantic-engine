@@ -1,12 +1,12 @@
 # Obsidian Semantic Engine
 
-**Version 0.2.1:** a self-hosted, single-owner knowledge base for Obsidian and MCP-compatible AI clients. Choose Cloudflare R2 or the original private GitHub backend.
+**Version 0.3.1:** a self-hosted, single-owner knowledge base for Obsidian and MCP-compatible AI clients. Choose Cloudflare R2 (with tracked AI writes, device receipts and revision recovery) or the original private GitHub backend.
 
 Search your Obsidian notes by meaning from ChatGPT, Claude, Codex and other compatible clients. Follow note links and read current revisions. Keep Markdown in private cloud storage with a derived search index on your Cloudflare account.
 
 This repository contains an Obsidian desktop/mobile plugin, a Cloudflare Worker, an OAuth-protected MCP server, deployment scripts and automated tests. It is an independent plugin, not an Obsidian or OpenAI product.
 
-The R2 deployment and native ChatGPT OAuth connection have passed live tests with synthetic data. Native Obsidian device testing and first sync of an owner's real vault remain separate acceptance checks. See [verification](docs/VERIFICATION.md).
+The R2 deployment, tracked MCP writes, revision recovery and native OAuth connection are verified live on Cloudflare. See [write delivery](docs/WRITE-DELIVERY.md) and [verification](docs/VERIFICATION.md).
 
 ## Start here
 

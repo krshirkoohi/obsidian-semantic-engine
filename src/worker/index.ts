@@ -1,6 +1,6 @@
 import { OAuthProvider } from '@cloudflare/workers-oauth-provider';
 import { z } from 'zod';
-import { endpoint, HttpError, MAX_NOTE_BYTES } from '../shared';
+import { APP_VERSION, endpoint, HttpError, MAX_NOTE_BYTES } from '../shared';
 import { authorise, rateLimit, secretMatches } from './auth';
 import { R2Vault } from './r2';
 import { openVault } from './vault';
@@ -55,7 +55,7 @@ export default {
       if (!env.PUBLIC_URL || !env.OWNER_PASSWORD || env.OWNER_PASSWORD.length<32 || !env.SYNC_TOKEN || env.SYNC_TOKEN.length<32) throw new HttpError(503,'Deployment is not configured.');
       const origin = endpoint(env.PUBLIC_URL), url = new URL(request.url);
       if (url.origin !== origin) throw new HttpError(421,'Use the configured server origin.');
-      if (url.pathname === '/health' && request.method === 'GET') return Response.json({service:'obsidian-semantic-engine',version:'0.3.0',configured:true});
+      if (url.pathname === '/health' && request.method === 'GET') return Response.json({service:'obsidian-semantic-engine',version:APP_VERSION,configured:true});
       if (request.headers.has('Origin') && request.headers.get('Origin') !== origin && request.headers.get('Origin') !== 'https://chatgpt.com') throw new HttpError(403,'Origin is not allowed.');
       // Read with an explicit limit, including requests that omit Content-Length.
       if (request.body) {

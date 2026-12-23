@@ -20,7 +20,7 @@ export function sourceUrls(env: Env, path: string, commit: string, start?: numbe
 export async function searchNotes(env: Env, input: SearchInput) {
   const args = searchSchema.parse(input);
   const tokens = [...new Set(args.query.toLowerCase().match(/[\p{L}\p{N}_]+/gu) || [])].slice(0, 20);
-  const fts = tokens.map(t => `"${t}"`).join(' OR ');
+  const fts = tokens.map(t => t.length >= 3 ? `"${t}"*` : `"${t}"`).join(' OR ');
   const lexical = fts ? (await env.DB.prepare('SELECT id,bm25(chunks_fts,0,2,3,1,2) AS rank FROM chunks_fts WHERE chunks_fts MATCH ? ORDER BY rank LIMIT 60').bind(fts).all<{id: string}>()).results : [];
   let semantic = 'available';
   let dense: {id: string; score: number}[] = [];
@@ -36,11 +36,13 @@ export async function searchNotes(env: Env, input: SearchInput) {
   const ids=[...scores.keys()],rows: (ChunkRow & NoteRow & {source_commit:string})[]=[];
   for(let i=0;i<ids.length;i+=80){const part=ids.slice(i,i+80);rows.push(...(await env.DB.prepare(`SELECT c.*,n.title,n.sha,n.source_commit,n.tags,n.date,n.date_source,n.indexed_at FROM chunks c JOIN notes n ON c.path=n.path WHERE c.id IN (${part.map(()=>'?').join(',')}) AND n.active=1`).bind(...part).all<ChunkRow & NoteRow & {source_commit:string}>()).results);}
   const excluded=openVault(env).excluded;
+  const wantedTag=args.tag?.replace(/^#/, '').toLowerCase();
   for (const row of rows) {
     const id=row.id,score=scores.get(id)!;
     if (!included(row.path,excluded)) continue;
     const tags = JSON.parse(row.tags) as string[];
-    if ((args.tag && !tags.includes(args.tag.replace(/^#/, ''))) || (args.path_prefix && !row.path.startsWith(args.path_prefix)) || (args.date_from && (!row.date || row.date < args.date_from)) || (args.date_to && (!row.date || row.date > args.date_to))) continue;
+    const tagMatch = !wantedTag || tags.some(t => { const low = t.toLowerCase(); return low === wantedTag || low.startsWith(wantedTag + '/'); });
+    if (!tagMatch || (args.path_prefix && !row.path.startsWith(args.path_prefix)) || (args.date_from && (!row.date || row.date < args.date_from)) || (args.date_to && (!row.date || row.date > args.date_to))) continue;
     found.push({ id: row.path, chunk_id: id, title: row.title, heading: row.heading, text: row.content, sha: row.sha, line_start: row.line_start, line_end: row.line_end, tags, date: row.date, date_source: row.date_source, indexed_at: row.indexed_at, score: score.score, matched_by: score.via, ...sourceUrls(env, row.path, row.source_commit, row.line_start, row.line_end) });
   }
   found.sort((a,b) => b.score - a.score);

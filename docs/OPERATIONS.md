@@ -2,9 +2,7 @@
 
 ## Conflicts
 
-Open the original note and compare its copy under **Semantic Engine Conflicts**. Merge manually, then run **Resolve current note conflict: keep this device copy**, followed by sync. Or choose **use cloud copy**; it saves the local text before replacement.
-
-For a local deletion versus remote edit, undo the deletion or restore the current cloud note locally, then resolve it. For a remote deletion versus local edit, keeping the local copy explicitly recreates it. Conflict copies are never uploaded.
+Click the **Semantic Engine** status bar item (or run **Semantic Engine: Show sync status**) to review conflicts and resolve each one directly (**Keep this device**, **Use cloud copy**, or **Restore cloud copy** / **Delete from cloud** for local-delete conflicts). You can also open either the original note or its copy under **Semantic Engine Conflicts** and run the resolve commands from the Command Palette. Every resolution keeps a safety copy before replacing or deleting. Conflict copies are never uploaded.
 
 ## Lag and recovery
 
@@ -26,7 +24,17 @@ Disconnect through the MCP client to request revocation where supported. To revo
 
 ## Backups and rebuilds
 
-Keep a separate backup of the private source vault (R2 bucket or GitHub repository) against account loss. To rebuild the mirror, provision fresh D1 and Vectorize resources together, apply the schema and change both bindings. Keep the same source vault. The next refresh imports it. Check the replacement before deleting old stores, and do not share stores between two active coordinators.
+Keep a separate backup of the private source vault (R2 bucket or GitHub repository) against account loss. For R2 deployments, run:
+
+```bash
+npm run backup
+# Include full historical revision chains as well as active heads:
+npm run backup -- --all-history
+```
+
+This downloads `vault/manifest.json` and revision objects into a private `~/Backups/<bucket>-YYYY-MM-DD/` folder, verifies every revision's SHA-256 digest and exports all active notes as plain Markdown under `notes/`.
+
+To rebuild the mirror, provision fresh D1 and Vectorize resources together, apply the schema and change both bindings. Keep the same source vault. The next refresh imports it. Check the replacement before deleting old stores, and do not share stores between two active coordinators.
 
 ## Pause and remove
 
