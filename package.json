@@ -17,11 +17,14 @@
     "smoke": "node scripts/smoke.mjs",
     "configure:chatgpt": "node scripts/configure-chatgpt.mjs",
     "recover": "node scripts/recover.mjs",
-    "backup": "node scripts/backup.mjs"
+    "backup": "node scripts/backup.mjs",
+    "setup": "npm run build && node dist/setup.mjs",
+    "setup:mcp": "node dist/setup-mcp.mjs"
   },
   "dependencies": {
     "@cloudflare/workers-oauth-provider": "1.2.1",
     "@modelcontextprotocol/sdk": "1.32.0",
+    "uqr": "^0.1.3",
     "yaml": "2.9.1",
     "zod": "4.6.5"
   },

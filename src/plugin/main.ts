@@ -66,6 +66,16 @@ export default class SemanticEnginePlugin extends Plugin {
     this.addCommand({ id: 'show-status', name: 'Show sync status', callback: () => void this.showStatus() });
     this.addCommand({ id: 'resolve-local', name: 'Resolve current note conflict: keep this device copy', callback: () => void this.resolve('local') });
     this.addCommand({ id: 'resolve-remote', name: 'Resolve current note conflict: use cloud copy', callback: () => void this.resolve('remote') });
+    this.registerObsidianProtocolHandler('semantic-engine-setup', params => {
+      try {
+        const origin = endpoint((params.server || '').trim());
+        const token = (params.token || '').trim();
+        if (token.length < 32) throw new Error('The pairing link is missing a valid device token.');
+        new PairingModal(this, origin, token).open();
+      } catch (e) {
+        new Notice(e instanceof Error ? e.message : 'Invalid Semantic Engine pairing link.', 7000);
+      }
+    });
     this.registerEvent(this.app.vault.on('create', () => this.schedule()));
     this.registerEvent(this.app.vault.on('modify', () => this.schedule()));
     this.registerEvent(this.app.vault.on('delete', file => {
@@ -510,5 +520,39 @@ class EngineSettings extends PluginSettingTab {
 
     containerEl.createEl('p', { text: `Device ID: ${this.plugin.deviceId()}`, cls: 'semantic-engine-muted' });
     containerEl.createEl('p', { text: 'Do not run another bidirectional sync service over these notes at the same time. Attachments, Canvas files, hidden folders and Semantic Engine Conflicts are excluded.' });
+  }
+}
+
+class PairingModal extends Modal {
+  constructor(private plugin: SemanticEnginePlugin, private serverOrigin: string, private deviceToken: string) {
+    super(plugin.app);
+  }
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.empty();
+    this.titleEl.setText('Connect Semantic Engine');
+    const card = contentEl.createDiv({ cls: 'semantic-engine-card' });
+    card.createEl('p', { text: `Server: ${this.serverOrigin}`, cls: 'semantic-engine-strong' });
+    card.createEl('p', { text: `Vault: ${this.app.vault.getName()}`, cls: 'semantic-engine-muted' });
+    contentEl.createEl('p', { text: 'Only continue if you started this pairing from your own setup wizard. Markdown notes in this vault (outside excluded folders) will sync with this private Cloudflare server.' });
+    const actions = contentEl.createDiv({ cls: 'semantic-engine-actions' });
+    const connectBtn = actions.createEl('button', { text: 'Connect and start sync', cls: 'mod-cta' });
+    connectBtn.addEventListener('click', async () => {
+      connectBtn.disabled = true;
+      try {
+        await this.plugin.setServer(this.serverOrigin);
+        this.plugin.saveToken(this.deviceToken);
+        this.plugin.settings.enabled = true;
+        await this.plugin.saveSettings();
+        this.close();
+        new Notice('Connected to Semantic Engine. Starting first sync…');
+        void this.plugin.sync(true);
+      } catch (e) {
+        connectBtn.disabled = false;
+        new Notice(e instanceof Error ? e.message : 'Could not apply pairing settings.');
+      }
+    });
+    const cancelBtn = actions.createEl('button', { text: 'Cancel' });
+    cancelBtn.addEventListener('click', () => this.close());
   }
 }
