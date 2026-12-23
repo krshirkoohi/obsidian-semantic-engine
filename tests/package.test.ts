@@ -27,6 +27,8 @@ describe('distribution and setup',()=>{
     const config=makeConfig(base,{name:'my-engine',repository:'owner/private-vault',origin:'https://engine.example',branch:'main',vaultName:'My Vault'});
     expect(config.vars.PUBLIC_URL).toBe('https://engine.example');expect(config.d1_databases).toBeUndefined();expect(config.kv_namespaces).toBeUndefined();expect(config.vectorize).toBeUndefined();
     expect(base.d1_databases).toHaveLength(1);
+    const r2=makeConfig(base,{name:'my-r2-engine',repository:'',origin:'https://engine.example',branch:'main',vaultName:'My Vault',backend:'r2'});
+    expect(r2.vars.STORAGE_BACKEND).toBe('r2');expect(r2.vars.GITHUB_REPOSITORY).toBeUndefined();expect(r2.vars.GITHUB_BRANCH).toBeUndefined();
     for(const url of ['http://engine.example','https://user:pass@engine.example','https://engine.example/mcp','https://engine.example?key=secret'])expect(()=>serverOrigin(url)).toThrow();
     expect(()=>makeConfig(base,{name:'bad;command',repository:'a/b',origin:'https://e.example',branch:'main',vaultName:'Vault'})).toThrow();
   });

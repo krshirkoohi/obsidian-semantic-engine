@@ -1,5 +1,16 @@
 # Verification record
 
+## Version 0.2.0 (23 December 2026)
+
+- 45 passing tests in four files, including three new integration tests with real local R2 bindings and the production Worker.
+- Tests cover concurrent first writes, stale edits/deletes, recoverable history and a round trip through two separately authorised MCP clients.
+- Type checking, plugin and Worker builds, both GitHub and R2 Wrangler deployment dry runs, and package checksum validation passed.
+- AI and Vectorize remain fixtures in these local tests. No cloud resources were deployed, no real accounts connected, and no personal vault data accessed. Native device tests and live semantic retrieval still need verification.
+
+---
+
+## Historical version 0.1.0
+
 Date: 4 October 2026. Target: version 0.1.0.
 
 ## Executed automatically

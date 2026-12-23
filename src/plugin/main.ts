@@ -25,7 +25,7 @@ export default class SemanticEnginePlugin extends Plugin {
     this.addCommand({id:'sync-now',name:'Sync now',callback:()=>void this.sync(true)});
     this.addCommand({id:'show-status',name:'Show sync status',callback:()=>void this.showStatus()});
     this.addCommand({id:'resolve-local',name:'Resolve current note conflict: keep this device copy',callback:()=>void this.resolve('local')});
-    this.addCommand({id:'resolve-remote',name:'Resolve current note conflict: use GitHub copy',callback:()=>void this.resolve('remote')});
+    this.addCommand({id:'resolve-remote',name:'Resolve current note conflict: use cloud copy',callback:()=>void this.resolve('remote')});
     this.registerEvent(this.app.vault.on('create',()=>this.schedule()));
     this.registerEvent(this.app.vault.on('modify',()=>this.schedule()));
     this.registerEvent(this.app.vault.on('delete',file=>{
@@ -114,7 +114,7 @@ export default class SemanticEnginePlugin extends Plugin {
       const local=await this.app.vault.read(file);
       let remote:NoteContent;
       try{remote=await this.remote().read(file.path);}catch(e){
-        if(e instanceof HttpError&&e.status===404&&choice==='local'){const saved=await this.remote().write(file.path,local,null);this.state.files[file.path]={sha:saved.sha,hash:await digest(local)};delete this.state.conflicts[file.path];await this.checkpoint();new Notice('Local note restored to GitHub.');return;}
+        if(e instanceof HttpError&&e.status===404&&choice==='local'){const saved=await this.remote().write(file.path,local,null);this.state.files[file.path]={sha:saved.sha,hash:await digest(local)};delete this.state.conflicts[file.path];await this.checkpoint();new Notice('Local note restored to the cloud.');return;}
         throw e;
       }
       // Save both versions before explicitly resolving the conflict.
@@ -122,7 +122,7 @@ export default class SemanticEnginePlugin extends Plugin {
       if(choice==='remote')await this.local().conflict(file.path,local,await digest(local));
       if(choice==='remote')await this.local().replace(file.path,remote.content,local);
       this.state.files[file.path]={sha:remote.sha,hash:await digest(remote.content)};delete this.state.conflicts[file.path];await this.checkpoint();
-      new Notice(choice==='local'?'Conflict resolved. Sync will upload this device copy.':'GitHub copy restored.');
+      new Notice(choice==='local'?'Conflict resolved. Sync will upload this device copy.':'Cloud copy restored.');
     }catch(e){new Notice(e instanceof Error?e.message:'Could not resolve conflict.');}
     finally{this.busy=false;}
     this.schedule();
@@ -132,9 +132,9 @@ class EngineSettings extends PluginSettingTab {
   constructor(private plugin:SemanticEnginePlugin){super(plugin.app,plugin);}
   display() {
     const {containerEl}=this;containerEl.empty();containerEl.createEl('h2',{text:'Semantic Engine'});
-    containerEl.createEl('p',{text:'Connect each device to the same private vault. Only Markdown notes sync. GitHub keeps note history. Cloudflare stores the mirror and processes embeddings. ChatGPT receives tool results. No data is sent until you enable sync.'});
+    containerEl.createEl('p',{text:'Connect each device to the same private vault. Only Markdown notes sync. The configured backend keeps note history. Cloudflare processes embeddings. Connected AI clients receive tool results. No data is sent until you enable sync.'});
     new Setting(containerEl).setName('Server URL').setDesc('Your Cloudflare Worker HTTPS address. Changing this pauses sync.').addText(t=>t.setValue(this.plugin.settings.server).setPlaceholder('https://your-engine.workers.dev').onChange(value=>{void this.plugin.setServer(value).catch(()=>{});}));
-    new Setting(containerEl).setName('Device sync token').setDesc('Stored on this device. It is separate from the owner connection password used for ChatGPT.').addText(t=>{t.inputEl.type='password';t.setValue(this.plugin.token).onChange(v=>this.plugin.saveToken(v));});
+    new Setting(containerEl).setName('Device sync token').setDesc('Stored on this device. It is separate from the owner connection password used for connected AI clients.').addText(t=>{t.inputEl.type='password';t.setValue(this.plugin.token).onChange(v=>this.plugin.saveToken(v));});
     new Setting(containerEl).setName('Enable sync').setDesc('Uploads local Markdown and downloads remote changes. First-sync differences create conflict copies. Mobile sync runs while Obsidian is open.').addToggle(t=>t.setValue(this.plugin.settings.enabled).onChange(async v=>{this.plugin.settings.enabled=v;await this.plugin.saveSettings();if(v)void this.plugin.sync(true);}));
     new Setting(containerEl).setName('Sync now').addButton(b=>b.setButtonText('Sync').onClick(()=>void this.plugin.sync(true)));
     new Setting(containerEl).setName('Status and conflicts').addButton(b=>b.setButtonText('Show status').onClick(()=>void this.plugin.showStatus()));

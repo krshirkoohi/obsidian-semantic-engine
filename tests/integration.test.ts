@@ -153,3 +153,51 @@ describe('Cloudflare workerd, D1, KV, OAuth and MCP integration',()=>{
     expect((await h.mf.dispatchFetch('https://wrong.example/mcp')).status).toBe(421);
   });
 });
+
+describe('R2 vault with real local R2, OAuth, sync and indexing',()=>{
+  beforeAll(async()=>{h=await harness('r2');});
+  afterAll(async()=>{await h?.close();});
+  it('starts empty, protects history, and publishes only one concurrent create',async()=>{
+    expect((await h.call('/api/history?path=Test.md')).status).toBe(401);
+    expect((await (await h.api('/api/notes')).json() as any).notes).toEqual([]);
+    const writes=await Promise.all(['first','second'].map(content=>h.api('/api/note','PUT',{path:'Test.md',content,expected_sha:null})));
+    expect(writes.map(r=>r.status).sort()).toEqual([200,409]);
+    const note=await (await h.api('/api/note?path=Test.md')).json() as any;
+    const history=await (await h.api('/api/history?path=Test.md')).json() as any;
+    expect(history.versions).toHaveLength(1);expect(history.versions[0].content).toBe(note.content);
+  });
+  it('rejects stale writes and retains committed edits, deletions and restorations',async()=>{
+    const previous=await (await h.api('/api/note?path=Test.md')).json() as any;
+    const edits=await Promise.all(['cloud one','cloud two'].map(content=>h.api('/api/note','PUT',{path:'Test.md',content,expected_sha:previous.sha})));
+    expect(edits.map(r=>r.status).sort()).toEqual([200,409]);
+    const note=await (await h.api('/api/note?path=Test.md')).json() as any;
+    expect((await h.api('/api/note','DELETE',{path:'Test.md',expected_sha:previous.sha})).status).toBe(409);
+    expect((await h.api('/api/note','DELETE',{path:'Test.md',expected_sha:note.sha})).status).toBe(200);
+    expect((await h.api('/api/note?path=Test.md')).status).toBe(404);
+    const history=await (await h.api('/api/history?path=Test.md')).json() as any;
+    expect(history.versions.map((v:any)=>v.content)).toEqual([null,note.content,previous.content]);
+    expect((await h.api('/api/note','PUT',{path:'Test.md',content:previous.content,expected_sha:null})).status).toBe(200);
+    const restored=await (await h.api('/api/note?path=Test.md')).json() as any;
+    expect(restored.content).toBe(previous.content);expect(restored.sha).not.toBe(previous.sha);
+    expect((await h.api('/api/note','PUT',{path:'test.md',content:'collision',expected_sha:null})).status).toBe(409);
+    expect((await h.api('/api/note','PUT',{path:'Private/Secret.md',content:'hidden',expected_sha:null})).status).toBe(403);
+    expect((await h.api('/api/history?path=Private/Secret.md')).status).toBe(403);
+  });
+  it('shares device notes across independent authenticated MCP clients and indexes edits',async()=>{
+    const created=await h.api('/api/note','PUT',{path:'Ideas.md',content:'# Ideas\nUnique lemon chicken experiment. [[Test]]',expected_sha:null});
+    expect(created.status).toBe(200);
+    expect((await h.sync()).complete).toBe(true);
+    const reader=await token(),writer=await token(true);
+    const found=await rpc(reader.access_token,'tools/call',{name:'search',arguments:{query:'lemon chicken'}});
+    expect(found.body.result.content[0].text).toContain('Ideas.md');
+    expect(found.body.result.content[0].text).toContain('obsidian://open');
+    const {sha}=await created.json() as any;
+    const edit=await rpc(writer.access_token,'tools/call',{name:'write_note',arguments:{path:'Ideas.md',content:'# Updated\nPurple telescope. [[Test]]',expected_sha:sha}});
+    expect(edit.body.result.isError).not.toBe(true);
+    const read=await rpc(reader.access_token,'tools/call',{name:'get_note',arguments:{path:'Ideas.md'}});
+    expect(read.body.result.content[0].text).toContain('Purple telescope');
+    expect((await h.sync()).complete).toBe(true);
+    const result=await (await h.api('/api/search','POST',{query:'Purple telescope'})).json() as any;
+    expect(result.results.find((r:any)=>r.id==='Ideas.md').text).toContain('Purple telescope');
+  });
+});

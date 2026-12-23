@@ -1,5 +1,7 @@
 # Deploy to Cloudflare
 
+For a new Cloudflare-only vault without a GitHub notes repository, use [the R2 deployment guide](R2.md). This guide covers the original GitHub backend.
+
 Deploy one Worker and one private notes repository per person or trusted vault. This is not a multi-tenant service: every authorised reader of a deployment can access its included notes.
 
 ## Prerequisites

@@ -33,7 +33,7 @@ export async function syncVault(local:LocalVault, remote:RemoteVault, state:Sync
       if(text===null&&!r) {delete state.files[path];delete state.conflicts[path];state.deleted=state.deleted.filter(p=>p!==path);await checkpoint();continue;}
       if(text===null&&r) {
         if(base&&state.deleted.includes(path)) {
-          if(r.sha!==base.sha) {state.conflicts[path]='Deleted here, edited on GitHub. Restore or resolve this note before deleting it.';failures.push(path);await checkpoint();continue;}
+          if(r.sha!==base.sha) {state.conflicts[path]='Deleted here, edited in the cloud. Restore or resolve this note before deleting it.';failures.push(path);await checkpoint();continue;}
           deletions.push({path,sha:base.sha});continue;
         }
         const fresh=await remote.read(path);
@@ -43,7 +43,7 @@ export async function syncVault(local:LocalVault, remote:RemoteVault, state:Sync
       if(text!==null&&!r) {
         if(base) {
           if(hash===base.hash) {await local.trash(path,text);delete state.files[path];delete state.conflicts[path];deleted++;await checkpoint();continue;}
-          state.conflicts[path]='Edited here, deleted on GitHub. Choose which version to keep.';failures.push(path);await checkpoint();continue;
+          state.conflicts[path]='Edited here, deleted in the cloud. Choose which version to keep.';failures.push(path);await checkpoint();continue;
         }
         const written=await remote.write(path,text,null);
         state.files[path]={sha:written.sha,hash:hash!};delete state.conflicts[path];pushed++;await checkpoint();continue;
@@ -59,7 +59,7 @@ export async function syncVault(local:LocalVault, remote:RemoteVault, state:Sync
           await local.replace(path,fresh.content,text);state.files[path]={sha:fresh.sha,hash:remoteHash};delete state.conflicts[path];pulled++;await checkpoint();continue;
         }
         await local.conflict(path,fresh.content,fresh.sha);
-        state.conflicts[path]='Both copies differ. Your note is unchanged; the GitHub copy is in Semantic Engine Conflicts.';failures.push(path);await checkpoint();
+        state.conflicts[path]='Both copies differ. Your note is unchanged; the cloud copy is in Semantic Engine Conflicts.';failures.push(path);await checkpoint();
       }
     } catch(e) {failures.push(path);state.conflicts[path]=e instanceof Error?e.message:'Sync failed; changes kept locally.';await checkpoint();}
   }

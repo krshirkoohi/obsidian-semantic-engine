@@ -1,5 +1,7 @@
 # Obsidian Semantic Engine
 
+**0.2.0 Christmas MVP:** choose the new Cloudflare-only R2 backend for your own notes, or keep using the original GitHub backend. See [R2 quick start and recovery](docs/R2.md) and [connect AI clients](docs/AI-CLIENTS.md). The original GitHub instructions below still apply to that backend.
+
 Search your Obsidian notes by meaning from ChatGPT, follow their links and read the current source. Keep Markdown in a **private GitHub repository**, with a search mirror on your Cloudflare account.
 
 This repository contains an Obsidian desktop/mobile plugin, a Cloudflare Worker, an OAuth-protected MCP server, deployment scripts and automated tests. It is an independent plugin, not an Obsidian or OpenAI product.

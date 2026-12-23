@@ -1,4 +1,4 @@
-import { GitHubVault } from './github';
+import { openVault } from './vault';
 import { parseNote, resolveLink } from './markdown';
 import type { Env } from './types';
 import { MAX_NOTE_BYTES } from '../shared';
@@ -64,7 +64,7 @@ async function rebuildLinks(env: Env) {
 }
 export async function syncMirror(env: Env) {
   const started = Date.now();
-  const vault = new GitHubVault(env), snapshot = await vault.list();
+  const vault = openVault(env), snapshot = await vault.list();
   const old = await env.DB.prepare('SELECT path,sha,active FROM notes').all<{path: string; sha: string; active: number}>();
   const oldMap = new Map(old.results.map(n => [n.path, n]));
   const current = new Set(snapshot.notes.map(n => n.path));
@@ -102,7 +102,7 @@ export async function syncMirror(env: Env) {
 export async function mirrorStatus(env: Env) {
   const rows = await env.DB.prepare('SELECT key,value FROM state').all<{key: string; value: string}>();
   const errors = await env.DB.prepare('SELECT path,error,attempted_at FROM index_errors ORDER BY attempted_at DESC LIMIT 20').all();
-  return { ...Object.fromEntries(rows.results.map(r => [r.key, JSON.parse(r.value)])), errors: errors.results, vector_consistency: 'eventual', freshness_note: 'Search reflects the indexed snapshot. Use get_note for the current GitHub revision.' };
+  return { ...Object.fromEntries(rows.results.map(r => [r.key, JSON.parse(r.value)])), errors: errors.results, vector_consistency: 'eventual', freshness_note: 'Search reflects the indexed snapshot. Use get_note for the current vault revision.' };
 }
 export class MirrorCoordinator {
   private tail: Promise<unknown> = Promise.resolve();
@@ -114,7 +114,7 @@ export class MirrorCoordinator {
         if (result.continue) await this.ctx.storage.setAlarm(Date.now() + 30000);
         return result;
       } catch {
-        await state(this.env, 'last_error', { at: new Date().toISOString(), message: 'Mirror refresh failed. Check GitHub access and Cloudflare bindings.' });
+        await state(this.env, 'last_error', { at: new Date().toISOString(), message: 'Mirror refresh failed. Check vault storage access and Cloudflare bindings.' });
         throw new Error('Mirror refresh failed.');
       }
     });

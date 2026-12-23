@@ -5,13 +5,13 @@ async function api(path,method='GET',body){const response=await fetch(origin+pat
 if((await fetch(origin+'/api/notes')).status!==401)throw new Error('Unauthenticated vault request was not rejected.');
 if((await fetch(origin+'/mcp')).status!==401)throw new Error('Unauthenticated MCP request was not rejected.');
 console.log('Authentication boundaries passed.');
-await api('/api/notes');console.log('Private GitHub repository access passed.');
+await api('/api/notes');console.log('Private vault access passed.');
 if(process.argv.includes('--write')){
   const id=crypto.randomUUID(),path=`Semantic Engine Tests/${id}.md`,content=`# Installation test ${id}\nThe silver otter enjoys lemon soup.\n`;
   let sha;
   try{
     ({sha}=await api('/api/note','PUT',{path,content,expected_sha:null}));
-    const fetched=await api('/api/note?path='+encodeURIComponent(path));if(fetched.content!==content)throw new Error('GitHub round trip did not preserve content.');
+    const fetched=await api('/api/note?path='+encodeURIComponent(path));if(fetched.content!==content)throw new Error('Vault round trip did not preserve content.');
     await api('/api/sync','POST',{});
     let found=false;
     for(let i=0;i<12;i++){
@@ -20,7 +20,7 @@ if(process.argv.includes('--write')){
       console.log(`Waiting for the mirror (${i+1}/12)...`);await new Promise(r=>setTimeout(r,5000));
     }
     if(!found)throw new Error('The temporary test note did not appear in the mirror within 60 seconds. Check /api/status.');
-    console.log('GitHub create/read and live Cloudflare embedding/search passed.');
-  }finally{if(sha){await api('/api/note','DELETE',{path,expected_sha:sha});console.log('Temporary note deleted from the current vault. Its test-only content remains in Git history.');}}
+    console.log('Vault create/read and live Cloudflare embedding/search passed.');
+  }finally{if(sha){await api('/api/note','DELETE',{path,expected_sha:sha});console.log('Temporary note deleted from the current vault. Its test-only content remains in backend history.');}}
 }
 console.log('Check complete. OAuth client tests run separately in npm test.');

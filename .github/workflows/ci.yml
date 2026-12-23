@@ -21,6 +21,9 @@ jobs:
       - run: npm run deploy -- --dry-run
         env:
           WRANGLER_SEND_METRICS: 'false'
+      - run: npm run deploy -- --r2 --dry-run
+        env:
+          WRANGLER_SEND_METRICS: 'false'
       - run: npm run package
       - uses: actions/upload-artifact@v4
         with:
