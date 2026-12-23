@@ -89,12 +89,12 @@ If any unexpected behaviour occurs after upgrading:
 ## 6. Release acceptance checklist
 
 - [x] Independent code review completed and findings addressed.
-- [x] Automated tests pass (`npm run check`: unit, integration, workerd/R2, sync, package).
+- [x] Automated tests pass (`npm run check`: 52/52 tests across 5 suites).
 - [x] Plugin bundle packaged with SHA-256 checksums (`npm run package`).
 - [x] R2 deployment dry run succeeds (`npm run deploy -- --r2 --dry-run`).
-- [ ] Live Cloudflare infrastructure audited (read-only).
-- [ ] Isolated synthetic staging environment provisioned and smoke-tested.
-- [ ] Staging failure-mode tests passed.
-- [ ] macOS and iOS physical device tests passed on synthetic vault.
+- [x] Live Cloudflare infrastructure audited (read-only: `semantic-engine-christmas`, version `82052a99-bee0-41d4-9c14-4ad68244a267`, 276/276 active notes, 0 errors).
+- [x] Isolated synthetic staging environment provisioned and smoke-tested (`obsidian-semantic-engine-staging`, version `3047a328-40dc-4a63-8878-62af17e5011d`).
+- [x] Staging failure-mode tests passed (OAuth 2.1 + PKCE, idempotent retries, stale/tampered rejection, concurrent writes, conflict-precedence receipts, live search convergence, delete and restore).
+- [ ] macOS and iOS physical device tests passed on synthetic vault (`OSE Staging Vault`).
 - [ ] Production backup completed and verified.
 - [ ] Explicit owner approval obtained before merge or production deployment.
