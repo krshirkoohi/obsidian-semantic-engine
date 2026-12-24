@@ -73,10 +73,17 @@ export default class SemanticEnginePlugin extends Plugin {
   private async loadDeviceAsync() {
     const stored = await loadPersistedState<Partial<SyncState>>(this.stateKey() + ':state', this.legacyStore());
     if (stored) this.hydrateState(stored);
+    const storedAtt = await loadPersistedState<Partial<AttachmentSyncState>>(this.stateKey() + ':attachments', this.legacyStore());
+    if (storedAtt) {
+      this.attachmentState = {
+        files: storedAtt.files && typeof storedAtt.files === 'object' ? storedAtt.files : {},
+        deleted: Array.isArray(storedAtt.deleted) ? storedAtt.deleted : [],
+      };
+    }
   }
 
   async checkpoint() { await savePersistedState(this.stateKey() + ':state', this.state, this.legacyStore()); }
-  async checkpointAttachments() { this.app.saveLocalStorage(this.stateKey() + ':attachments', this.attachmentState); }
+  async checkpointAttachments() { await savePersistedState(this.stateKey() + ':attachments', this.attachmentState, this.legacyStore()); }
 
   private resetInterval() {
     if (this.intervalId) window.clearInterval(this.intervalId);
@@ -314,6 +321,10 @@ export default class SemanticEnginePlugin extends Plugin {
   private localBinary(): LocalBinaryVault {
     return {
       paths: async () => this.app.vault.getFiles().map(f => f.path).filter(p => includedAttachment(p, this.excluded)),
+      stat: async path => {
+        const f = this.app.vault.getAbstractFileByPath(path);
+        return f instanceof TFile ? { mtime: f.stat.mtime, size: f.stat.size } : null;
+      },
       readBinary: async path => {
         const f = this.app.vault.getAbstractFileByPath(path);
         return f instanceof TFile ? this.app.vault.readBinary(f) : null;
@@ -514,9 +525,10 @@ export default class SemanticEnginePlugin extends Plugin {
         }
       );
       let attPushed = 0, attPulled = 0, attDeleted = 0;
+      let attSkipped: string[] = [];
       if (config.attachments) {
         const attRes = await syncAttachments(this.localBinary(), this.remoteBinary(), this.attachmentState, () => this.checkpointAttachments(), this.excluded);
-        attPushed = attRes.pushed; attPulled = attRes.pulled; attDeleted = attRes.deleted;
+        attPushed = attRes.pushed; attPulled = attRes.pulled; attDeleted = attRes.deleted; attSkipped = attRes.skipped;
       }
       if (result.pushed || result.deleted || attPushed || attDeleted) await this.api('/api/sync', 'POST', {});
       let receiptPending = false;
@@ -534,10 +546,11 @@ export default class SemanticEnginePlugin extends Plugin {
               ? 'Synced (receipts pending)'
               : 'Synced'
       );
-      if (notify || result.conflicts.length) {
+      if (notify || result.conflicts.length || attSkipped.length) {
         const retryNote = result.transient.length ? ` ${result.transient.length} queued for retry.` : '';
         const attNote = attPushed || attPulled || attDeleted ? ` Attachments: ${attPushed} up, ${attPulled} down.` : '';
-        new Notice(`Semantic Engine: ${result.pushed} uploaded, ${result.pulled} downloaded, ${result.deleted} deleted.${attNote} ${result.conflicts.length} notes need attention.${retryNote}`);
+        const skipNote = attSkipped.length ? ` Skipped ${attSkipped.length} attachment(s) over 10 MB (${attSkipped.slice(0, 3).join(', ')}).` : '';
+        new Notice(`Semantic Engine: ${result.pushed} uploaded, ${result.pulled} downloaded, ${result.deleted} deleted.${attNote}${skipNote} ${result.conflicts.length} notes need attention.${retryNote}`);
       }
     } catch (e) {
       this.lastError = e instanceof Error ? e.message : 'Sync failed.';

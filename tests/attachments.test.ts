@@ -134,4 +134,57 @@ describe('R2 binary attachments and metadata-only search indexing', () => {
       await h.close();
     }
   });
+
+  it('skips binary disk reads for unchanged attachments and >10 MiB PDFs via mtime/size stat fast-path', async () => {
+    const files = new Map<string, { data: ArrayBuffer; mtime: number; reportedSize?: number }>([
+      ['Papers/Paper.pdf', { data: toBuf('PDF-BODY-1'), mtime: 1000 }],
+      ['Papers/HugeTextbook.pdf', { data: toBuf('placeholder'), mtime: 1000, reportedSize: 15 * 1024 * 1024 }],
+    ]);
+    let binaryReads = 0;
+    const local: LocalBinaryVault = {
+      paths: async () => [...files.keys()],
+      stat: async p => {
+        const f = files.get(p);
+        return f ? { mtime: f.mtime, size: f.reportedSize ?? f.data.byteLength } : null;
+      },
+      readBinary: async p => {
+        binaryReads++;
+        return files.get(p)?.data ?? null;
+      },
+      writeBinary: async (p, d) => { files.set(p, { data: d, mtime: 2000 }); },
+      trash: async p => { files.delete(p); },
+      conflictBinary: async () => {},
+    };
+    const remoteFiles = new Map<string, { sha: string; size: number; data: ArrayBuffer }>();
+    const remote: RemoteBinaryVault = {
+      list: async () => [...remoteFiles.entries()].map(([path, v]) => ({ path, sha: v.sha, size: v.size, type: 'PDF', mime: 'application/pdf' })),
+      read: async p => ({ sha: remoteFiles.get(p)!.sha, data: remoteFiles.get(p)!.data }),
+      write: async (p, d) => {
+        const sha = String(remoteFiles.size + 1).padStart(64, 'b');
+        remoteFiles.set(p, { sha, size: d.byteLength, data: d });
+        return { path: p, sha, size: d.byteLength, type: 'PDF', mime: 'application/pdf' };
+      },
+      remove: async p => { remoteFiles.delete(p); },
+    };
+
+    const state = emptyAttachmentState();
+    const r1 = await syncAttachments(local, remote, state, async () => {});
+    expect(r1.pushed).toBe(1);
+    expect(r1.skipped).toEqual(['Papers/HugeTextbook.pdf']);
+    expect(binaryReads).toBe(1); // HugeTextbook.pdf was NEVER read into memory!
+
+    // Second sync with unchanged mtime/size performs ZERO binary disk reads
+    binaryReads = 0;
+    const r2 = await syncAttachments(local, remote, state, async () => {});
+    expect(r2.pushed).toBe(0);
+    expect(r2.skipped).toEqual(['Papers/HugeTextbook.pdf']);
+    expect(binaryReads).toBe(0);
+
+    // Editing Paper.pdf bumps mtime -> detected and uploaded immediately
+    files.set('Papers/Paper.pdf', { data: toBuf('PDF-BODY-2'), mtime: 2000 });
+    binaryReads = 0;
+    const r3 = await syncAttachments(local, remote, state, async () => {});
+    expect(r3.pushed).toBe(1);
+    expect(binaryReads).toBe(1);
+  });
 });
