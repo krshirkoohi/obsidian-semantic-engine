@@ -53,6 +53,14 @@ Keep one D1/Vectorize pair and one coordinator namespace per deployment. Do not 
 
 ## Retrieval
 
-FTS indexes content, paths, headings and frontmatter. Embeddings include a bounded title/heading/metadata prefix. Reciprocal rank fusion combines candidate lists, followed by note deduplication and filters. Links resolve through paths and unique aliases; ambiguous titles are omitted.
+FTS indexes content, paths, headings and frontmatter. Embeddings include a bounded title/heading/metadata prefix. `search` supports three explicit retrieval modes via the optional `mode` parameter:
+
+- `hybrid` (default): combines FTS5 keyword matches and Vectorize semantic matches via Reciprocal Rank Fusion (`1 / (60 + rank)`), with explicit fallback diagnostics if semantic retrieval is unavailable.
+- `semantic`: runs Vectorize similarity exclusively without invoking FTS5, ranking by cosine similarity. Never silently falls back to keyword search.
+- `keyword`: runs FTS5 BM25 matching exclusively without invoking Workers AI or Vectorize.
+
+Every search response includes a `diagnostics` block (requested/executed mode, total and per-method timings, candidate counts before fusion, after hydration and after filters, per-method status distinguishing `unavailable` from `zero_results`, fallback reason and retrieval errors) plus per-result `rank`, `combined_score`, `keyword_score`, `keyword_rank`, `semantic_score`, `semantic_rank` and `matched_by`. When date/path/tag filters are active, SQL predicates are pushed down into FTS5 and Vectorize requests a wider `topK: 100` to reduce post-filter starvation.
+
+Links resolve through paths and unique aliases; ambiguous titles are omitted.
 
 Connectivity does not establish authority or truth. Dates come from explicit frontmatter or daily-note filenames. Renames change note and chunk IDs; Both backends retain history. Dense text may exceed the embedding model's token window despite the character limit; exact reads and lexical search retain the full source.
