@@ -1,6 +1,6 @@
 import { renderSVG } from 'uqr';
 import { z } from 'zod';
-import { APP_VERSION, digest, endpoint, HttpError, MAX_NOTE_BYTES } from '../shared';
+import { APP_VERSION, attachmentMeta, digest, endpoint, HttpError, MAX_ATTACHMENT_BYTES, MAX_NOTE_BYTES } from '../shared';
 import {
   DEFAULT_UPDATE_CHANNEL,
   EMBEDDED_CHANGELOG,
@@ -10,6 +10,7 @@ import {
   htmlToMarkdown,
   isNewerVersion,
   isPlaceholderSecret,
+  sanitiseAttachmentFilename,
   sanitiseImportFilename,
   UPSTREAM_REPO,
 } from '../shared-updates';
@@ -58,9 +59,9 @@ function isPlaceholderUrl(url: string | undefined): boolean {
 }
 
 /**
- * Resolves runtime credentials: explicit Wrangler secrets always take precedence.
- * For one-click "Deploy to Cloudflare" deployments without CLI secrets, falls back
- * to one-time sealed configuration stored privately in the owner's OAUTH_KV.
+ * Resolves runtime credentials: explicit Wrangler secrets always take precedence
+ * unless they contain known placeholder values. For one-click deploys without CLI
+ * secrets, falls back to one-time sealed configuration stored privately in OAUTH_KV.
  */
 export async function resolveRuntimeEnv(env: Env): Promise<RuntimeConfigResult> {
   const envPublicOk = !isPlaceholderUrl(env.PUBLIC_URL);
@@ -198,26 +199,35 @@ function renderLayout(title: string, body: string): Response {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${escapeHtml(title)} · Obsidian Semantic Engine</title>
+<title>${escapeHtml(title)} · Your Private Notes</title>
 <style>
-  :root { color-scheme: light dark; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
-  body { max-width: 780px; margin: 2rem auto; padding: 0 1.25rem 4rem; line-height: 1.55; }
-  h1, h2, h3 { line-height: 1.25; }
-  .card { border: 1px solid rgba(128,128,128,.35); border-radius: 12px; padding: 1.25rem; margin: 1.25rem 0; }
+  :root { color-scheme: light dark; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif; }
+  body { max-width: 760px; margin: 1.75rem auto; padding: 0 1.25rem 4rem; line-height: 1.6; }
+  h1 { font-size: 1.75rem; letter-spacing: -0.02em; margin-bottom: .35rem; }
+  h2 { font-size: 1.2rem; margin-top: 0; }
+  .steps { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: .5rem; margin: 1.25rem 0; }
+  .step { padding: .6rem .8rem; border-radius: 10px; border: 1px solid rgba(128,128,128,.28); font-size: .88rem; font-weight: 600; }
+  .step.done { border-color: rgba(22,163,74,.5); background: rgba(22,163,74,.08); }
+  .card { border: 1px solid rgba(128,128,128,.28); border-radius: 14px; padding: 1.35rem; margin: 1.2rem 0; }
   .muted { opacity: .75; font-size: .92rem; }
-  .badge { display: inline-block; padding: .15rem .55rem; border-radius: 999px; font-size: .82rem; border: 1px solid rgba(128,128,128,.4); }
-  .warn { border-left: 4px solid #d97706; padding: .75rem 1rem; background: rgba(217,119,6,.08); border-radius: 6px; margin: .75rem 0; }
-  .ok { border-left: 4px solid #16a34a; padding: .75rem 1rem; background: rgba(22,163,74,.08); border-radius: 6px; margin: .75rem 0; }
-  label { display: block; font-weight: 600; margin-top: .75rem; }
-  input[type=text], input[type=password], textarea { width: 100%; box-sizing: border-box; padding: .6rem .75rem; border-radius: 8px; border: 1px solid rgba(128,128,128,.45); font: inherit; margin-top: .25rem; }
-  button, .btn { display: inline-block; padding: .6rem 1rem; border-radius: 8px; border: 1px solid rgba(128,128,128,.45); background: #2563eb; color: #fff; font: inherit; font-weight: 600; cursor: pointer; text-decoration: none; margin-top: .75rem; }
-  button.secondary, .btn.secondary { background: transparent; color: inherit; }
-  button.danger { background: #dc2626; color: #fff; border-color: #dc2626; }
-  .qr { background: #fff; padding: 12px; border-radius: 10px; display: inline-block; max-width: 220px; }
+  .badge { display: inline-block; padding: .15rem .6rem; border-radius: 999px; font-size: .8rem; border: 1px solid rgba(128,128,128,.35); }
+  .warn { border-left: 4px solid #d97706; padding: .8rem 1rem; background: rgba(217,119,6,.08); border-radius: 8px; margin: .8rem 0; font-size: .94rem; }
+  .ok { border-left: 4px solid #16a34a; padding: .8rem 1rem; background: rgba(22,163,74,.08); border-radius: 8px; margin: .8rem 0; font-size: .94rem; }
+  .drop { border: 2px dashed rgba(128,128,128,.45); border-radius: 12px; padding: 1.1rem; text-align: center; margin-top: .75rem; }
+  label { display: block; font-weight: 600; margin-top: .85rem; }
+  input[type=text], input[type=password] { width: 100%; box-sizing: border-box; padding: .65rem .8rem; border-radius: 9px; border: 1px solid rgba(128,128,128,.4); font: inherit; margin-top: .3rem; }
+  button, .btn { display: inline-block; padding: .62rem 1.05rem; border-radius: 9px; border: 1px solid transparent; background: #0a84ff; color: #fff; font: inherit; font-weight: 600; cursor: pointer; text-decoration: none; margin-top: .75rem; }
+  button.secondary, .btn.secondary { background: transparent; color: inherit; border-color: rgba(128,128,128,.4); }
+  button.danger { background: #dc2626; color: #fff; }
+  .qr { background: #fff; padding: 14px; border-radius: 12px; display: inline-block; max-width: 224px; margin-top: .5rem; }
   .qr svg { width: 196px; height: 196px; display: block; }
-  pre { overflow-x: auto; padding: .75rem; border-radius: 8px; background: rgba(128,128,128,.12); font-size: .88rem; }
+  pre { overflow-x: auto; padding: .8rem; border-radius: 9px; background: rgba(128,128,128,.12); font-size: .86rem; white-space: pre-wrap; }
   code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .9em; }
-  .row { display: flex; gap: .75rem; flex-wrap: wrap; align-items: center; }
+  .row { display: flex; gap: .65rem; flex-wrap: wrap; align-items: center; }
+  details { border: 1px solid rgba(128,128,128,.28); border-radius: 14px; padding: 1rem 1.25rem; margin: 1.2rem 0; }
+  summary { font-weight: 700; cursor: pointer; font-size: 1.05rem; }
+  ul.clean { padding-left: 1.2rem; }
+  ul.clean li { margin: .45rem 0; }
 </style>
 </head>
 <body>${body}</body>
@@ -237,44 +247,53 @@ function renderLayout(title: string, body: string): Response {
 function renderFirstRunPage(origin: string): Response {
   const suggestedPassword = randomHex(20);
   const body = `
-<h1>Welcome to Obsidian Semantic Engine</h1>
-<p class="muted">Version ${escapeHtml(APP_VERSION)} · Private self-hosted setup on your own Cloudflare account.</p>
+<h1>Set up your private notes locker</h1>
+<p class="muted">Version ${escapeHtml(APP_VERSION)} · Just like iCloud Notes, except you own the keys and ChatGPT can search your notes privately.</p>
 
 <div class="ok">
-  <strong>Privacy guarantee:</strong> Your notes stay in your own Cloudflare account. Nobody else has access, and no note content is ever sent as telemetry.
+  <strong>100% private to you:</strong> Everything lives inside your own Cloudflare account. Nobody else (not even the creator) can see your notes, photos or PDFs.
 </div>
 
 <div class="card">
-  <h2>Step 1 of 5: Seal your private vault</h2>
-  <p>Choose a vault name and save your Owner Password. You will use this password once to connect ChatGPT and whenever you return to this setup page.</p>
+  <h2>Step 1 of 4: Seal your private vault</h2>
+  <p>Give your notebook a friendly name and save the password below in <strong>Apple Passwords</strong> (or any password manager). You will only need it when connecting ChatGPT or returning to this page.</p>
   <form method="post" action="/setup/seal">
-    <label>Vault name
-      <input type="text" name="vault_name" value="My Vault" required maxlength="80">
+    <label>Notebook name
+      <input type="text" name="vault_name" value="My Notes" required maxlength="80">
     </label>
-    <label>Owner Password (at least 32 characters — save this in your password manager)
-      <input type="text" name="owner_password" value="${escapeHtml(suggestedPassword)}" required minlength="32" maxlength="128">
+    <label>Your Private Password (already generated for you — copy it somewhere safe!)
+      <input type="text" id="pwInput" name="owner_password" value="${escapeHtml(suggestedPassword)}" required minlength="32" maxlength="128">
     </label>
-    <p class="muted">Server address locked to: <code>${escapeHtml(origin)}</code></p>
-    <div class="warn">
-      <strong>Cloudflare Free Tier defaults:</strong> Read-only ChatGPT access, 15-minute background catch-up schedule, and a 5,000-note safety limit keep a personal vault inside Cloudflare's free tier.
+    <div class="row">
+      <button type="button" class="secondary" onclick="navigator.clipboard?.writeText(document.getElementById('pwInput').value); this.textContent='Copied!';">Copy Password</button>
+      <button type="submit">Seal &amp; Activate Private Vault</button>
     </div>
-    <button type="submit">Seal &amp; Activate Private Vault</button>
+    <p class="muted" style="margin-top:.75rem">Private address: <code>${escapeHtml(origin)}</code></p>
   </form>
+</div>
+
+<div class="card">
+  <h2>Good to know (in plain English)</h2>
+  <ul class="clean">
+    <li><strong>Cloudflare Free Tier defaults:</strong> Designed to stay free ($0/month) for a personal vault. Cloudflare only asks for a card on file to unlock the free 10 GB storage tier.</li>
+    <li><strong>Photos &amp; PDFs are protected:</strong> Images, receipts, PDFs and short voice memos (up to 10 MB each) sync across your devices. Keep videos in Apple Photos.</li>
+    <li><strong>Read-only AI by default:</strong> ChatGPT can only read and search your notes unless you explicitly turn on editing later.</li>
+  </ul>
 </div>`;
-  return renderLayout('First-Run Setup', body);
+  return renderLayout('Set Up Your Notes', body);
 }
 
 function renderLoginPage(errorMessage?: string): Response {
   const body = `
-<h1>Obsidian Semantic Engine Setup</h1>
-<p class="muted">Version ${escapeHtml(APP_VERSION)} · Sign in with your Owner Password to pair devices, import notes, check updates or manage support mode.</p>
+<h1>Sign in to your notes setup</h1>
+<p class="muted">Enter the Private Password you saved during setup to bring in Apple Notes, pair a new phone, check updates or turn on Support Mode.</p>
 ${errorMessage ? `<div class="warn">${escapeHtml(errorMessage)}</div>` : ''}
 <div class="card">
   <form method="post" action="/setup/login">
-    <label>Owner Password
+    <label>Your Private Password
       <input type="password" name="password" required autocomplete="current-password">
     </label>
-    <button type="submit">Open Guided Wizard</button>
+    <button type="submit">Continue</button>
   </form>
 </div>`;
   return renderLayout('Sign In', body);
@@ -294,87 +313,111 @@ function renderWizardDashboard(env: Env, origin: string, supportActive: boolean,
   const body = `
 <div class="row" style="justify-content:space-between">
   <div>
-    <h1 style="margin-bottom:.25rem">Obsidian Semantic Engine</h1>
-    <p class="muted" style="margin-top:0">Vault: <strong>${escapeHtml(env.VAULT_NAME || 'My Vault')}</strong> · Installed: <span class="badge">v${escapeHtml(APP_VERSION)}</span> · Channel: <span class="badge">${escapeHtml(env.UPDATE_CHANNEL || DEFAULT_UPDATE_CHANNEL)}</span></p>
+    <h1>${escapeHtml(env.VAULT_NAME || 'My Notes')}</h1>
+    <p class="muted" style="margin-top:0">Private cloud locker active · <span class="badge">v${escapeHtml(APP_VERSION)}</span></p>
   </div>
   <form method="post" action="/setup/logout"><button class="secondary" type="submit">Sign out</button></form>
 </div>
 
-<div class="card">
-  <h2>Step 2: Pair Obsidian (Desktop &amp; iPhone)</h2>
-  <p>Install the plugin in Obsidian (from <a href="https://github.com/${UPSTREAM_REPO}/releases/latest" target="_blank" rel="noopener">GitHub Releases</a> or BRAT), then pair in one tap:</p>
-  <div class="row">
-    <a class="btn" id="pairLink" href="${escapeHtml(pairingUri)}">Open in Obsidian (Mac / Windows)</a>
-    <button class="secondary" type="button" id="copyTokenBtn">Copy Device Token</button>
-    ${canRotateToken ? '<button class="secondary" type="button" id="rotateTokenBtn">Rotate Device Token</button>' : ''}
-  </div>
-  <p class="muted">On iPhone or iPad, scan this QR code with your camera (generated privately on your own server):</p>
-  <div class="qr" id="qrBox">${qrSvg}</div>
+<div class="steps">
+  <div class="step done">1. Locker sealed ✓</div>
+  <div class="step">2. Bring Apple Notes</div>
+  <div class="step">3. Pair Mac &amp; iPhone</div>
+  <div class="step">4. Connect ChatGPT</div>
 </div>
 
 <div class="card">
-  <h2>Step 3: Import Existing Notes (Markdown or Apple Notes)</h2>
-  <p>Select Markdown (<code>.md</code>), plain text (<code>.txt</code>), or exported <strong>Apple Notes HTML</strong> (<code>.html</code>) files to upload straight into your private vault. No terminal required.</p>
-  <p class="muted"><strong>Apple Notes tip:</strong> Export notes using the free <em>Exporter</em> app or Obsidian's official <em>Importer</em> plugin, then drop the exported folder here (up to 50 files per batch; notes over 256 KiB and binary attachments stay local).</p>
-  <label>Destination folder inside vault
-    <input type="text" id="importFolder" value="Imported">
+  <h2>Step 2: Bring your notes, photos &amp; PDFs from Apple Notes</h2>
+  <p>You do not need a terminal. Export your Apple Notes using the free <strong>Exporter</strong> app (Mac App Store) or Obsidian's built-in <strong>Importer</strong>, then pick the exported notes, photos and PDFs below.</p>
+  <label>Folder name inside your vault
+    <input type="text" id="importFolder" value="Apple Notes">
   </label>
-  <label>Choose files (.md, .html, .txt)
-    <input type="file" id="importFiles" multiple accept=".md,.markdown,.html,.htm,.txt">
-  </label>
-  <button type="button" id="importBtn">Import Selected Notes</button>
+  <div class="drop">
+    <p style="margin:.2rem 0"><strong>Choose notes (.html, .md, .txt) and attachments (photos, PDFs, audio up to 10 MB)</strong></p>
+    <input type="file" id="importFiles" multiple accept=".md,.markdown,.html,.htm,.txt,.pdf,.png,.jpg,.jpeg,.gif,.webp,.heic,.mp3,.m4a,.wav,.ogg,.canvas,.csv,.docx,.xlsx,.pptx">
+    <br>
+    <button type="button" id="importBtn">Import Selected Files</button>
+  </div>
+  <p class="muted"><strong>Privacy of photos &amp; PDFs:</strong> Images and PDFs sync safely between your devices. Only their filename and file type (for example "Boiler Receipt (PDF)") are searchable by ChatGPT; their contents are never read by AI. Keep videos in Apple Photos.</p>
   <pre id="importOut" style="display:none"></pre>
 </div>
 
 <div class="card">
-  <h2>Step 4: Connect ChatGPT</h2>
+  <h2>Step 3: Connect Obsidian on your Mac &amp; iPhone</h2>
   <ol>
-    <li>Open ChatGPT &rarr; <strong>Settings &rarr; Connectors / Apps &rarr; Add custom MCP server</strong>.</li>
-    <li>Paste your private MCP URL: <code>${escapeHtml(mcpUrl)}</code></li>
-    <li>Approve the login screen with your <strong>Owner Password</strong>. Read-only search is enabled by default.</li>
+    <li>Install <strong>Obsidian</strong> (free at obsidian.md) and create a brand-new empty vault (keep iCloud Drive turned <strong>off</strong> for this vault).</li>
+    <li>Install the <strong>Obsidian Semantic Engine</strong> plugin from <a href="https://github.com/${UPSTREAM_REPO}/releases/latest" target="_blank" rel="noopener">GitHub Releases</a> (or BRAT on iPhone).</li>
+    <li>Tap the button below on your computer, or scan the QR code with your iPhone camera:</li>
   </ol>
-  <button class="secondary" type="button" onclick="navigator.clipboard.writeText(${JSON.stringify(mcpUrl)})">Copy MCP URL</button>
+  <div class="row">
+    <a class="btn" id="pairLink" href="${escapeHtml(pairingUri)}">Pair Mac / Windows in One Tap</a>
+    <button class="secondary" type="button" id="copyTokenBtn">Copy Device Key</button>
+    ${canRotateToken ? '<button class="secondary" type="button" id="rotateTokenBtn">Rotate Device Key</button>' : ''}
+  </div>
+  <div class="qr" id="qrBox">${qrSvg}</div>
 </div>
 
 <div class="card">
-  <h2>Step 5: Ask Your First Semantic Question</h2>
-  <p>Test search directly over your imported notes before switching to ChatGPT:</p>
-  <input type="text" id="qInput" placeholder="e.g. What did I note about my holiday plans?">
+  <h2>Step 4: Connect ChatGPT &amp; try your first question</h2>
+  <ol>
+    <li>In ChatGPT, open <strong>Settings &rarr; Apps / Connectors &rarr; Add custom connector</strong>.</li>
+    <li>Paste this private address: <code>${escapeHtml(mcpUrl)}</code></li>
+    <li>Sign in with your <strong>Private Password</strong> from Step 1.</li>
+  </ol>
+  <button class="secondary" type="button" onclick="navigator.clipboard?.writeText(${JSON.stringify(mcpUrl)}); this.textContent='Copied!';">Copy ChatGPT Address</button>
+
+  <h3 style="margin-top:1.4rem;margin-bottom:.35rem">Try a test question right here</h3>
+  <p class="muted" style="margin-top:0">Check that your imported notes and PDF/photo titles are searchable right now:</p>
+  <input type="text" id="qInput" placeholder="e.g. What did I note about Lisbon, or where is my Boiler Receipt PDF?">
   <button type="button" id="qBtn">Search My Notes</button>
   <pre id="qOut" style="display:none"></pre>
 </div>
 
 <div class="card">
-  <h2>Updates &amp; Plain-English Changelog</h2>
-  <p id="verStatus" class="muted">Checking latest stable release...</p>
-  <pre id="changelogBox" style="display:none"></pre>
-  <div class="row">
-    <button class="secondary" type="button" id="checkReleaseBtn">Check for updates</button>
-    <a class="btn secondary" href="https://github.com/${UPSTREAM_REPO}/releases/latest" target="_blank" rel="noopener">View latest release</a>
-    ${env.DEPLOY_HOOK_URL ? '<button type="button" id="triggerUpdateBtn">Update Server Now (with backup &amp; rollback)</button>' : ''}
-  </div>
-  <p class="muted">Server updates back up your vault manifest to R2, run D1 database migrations automatically, and roll back automatically if the health check fails.</p>
+  <h2>Honest limits (good to know for everyday use)</h2>
+  <ul class="clean">
+    <li><strong>One sync system only:</strong> Do not turn on iCloud Drive, Dropbox or Obsidian Sync on the same vault folder.</li>
+    <li><strong>Photos &amp; PDFs up to 10 MB:</strong> Sync safely across devices and are searchable by filename and file type. Keep videos and big media libraries in Apple Photos.</li>
+    <li><strong>iPhone sync runs while Obsidian is open:</strong> Voice dictation to ChatGPT works even while your phone is locked. After editing inside mobile Obsidian, glance for <code>Synced</code> before locking if you need it on your Mac right away.</li>
+    <li><strong>Free tier vs $5/month:</strong> Normal personal use fits inside Cloudflare's Free Tier. Importing thousands of notes in one day can hit Cloudflare's daily free limit (<code>code 7500</code>), which resets at midnight UTC or is lifted immediately by Cloudflare Workers Paid ($5/month).</li>
+  </ul>
 </div>
 
-<div class="card">
-  <h2>Cost Guardrails (Cloudflare Free Tier)</h2>
-  <div class="warn">
-    <strong>Stay inside Free Tier:</strong> Your defaults are tuned for a personal vault at $0/month. Confirm before enabling Workers Paid, storing over 10 GB in R2, or indexing thousands of notes in a single day.
-  </div>
-  <ul>${guardrailsHtml}</ul>
-</div>
+<details>
+  <summary>Manage &amp; Advanced (Updates, Cost Guardrails, Support Mode)</summary>
 
-<div class="card">
-  <h2>Privacy Boundary &amp; Opt-In Support Mode</h2>
-  <p>No telemetry containing note content is ever collected. Maintainers have zero access to your vault.</p>
-  <p id="supportStatus">${supportActive ? `<strong>Support Mode is ACTIVE</strong> (expires ${escapeHtml(supportExpiresAt || '')}). Diagnostics never include note titles, paths or content.` : 'Support Mode is <strong>OFF</strong> (default).'}</p>
-  <div class="row">
-    <button class="secondary" type="button" id="enableSupportBtn">Enable Support Mode (60 min)</button>
-    <button class="danger" type="button" id="revokeSupportBtn">Revoke Support Mode</button>
-    <button class="secondary" type="button" id="copyDiagBtn">Copy Safe Diagnostics</button>
+  <div class="card">
+    <h2>Updates &amp; Plain-English Changelog</h2>
+    <p id="verStatus" class="muted">Checking latest stable release...</p>
+    <pre id="changelogBox" style="display:none"></pre>
+    <div class="row">
+      <button class="secondary" type="button" id="checkReleaseBtn">Check for updates</button>
+      <a class="btn secondary" href="https://github.com/${UPSTREAM_REPO}/releases/latest" target="_blank" rel="noopener">View latest release</a>
+      ${env.DEPLOY_HOOK_URL ? '<button type="button" id="triggerUpdateBtn">Update Server Now (with backup &amp; rollback)</button>' : ''}
+    </div>
+    <p class="muted">Server updates back up your vault list first, update the database automatically, and roll back automatically if the health check fails.</p>
   </div>
-  <pre id="supportOut" style="display:none"></pre>
-</div>
+
+  <div class="card">
+    <h2>Cost Guardrails (Cloudflare Free Tier)</h2>
+    <div class="warn">
+      <strong>Stay inside Free Tier:</strong> Your defaults are tuned for a personal vault at $0/month. Confirm before enabling Workers Paid, storing over 10 GB in R2, or indexing thousands of notes in a single day.
+    </div>
+    <ul>${guardrailsHtml}</ul>
+  </div>
+
+  <div class="card">
+    <h2>Privacy Boundary &amp; Opt-In Support Mode</h2>
+    <p>No telemetry containing note content is ever collected. Maintainers have zero access to your vault.</p>
+    <p id="supportStatus">${supportActive ? `<strong>Support Mode is ACTIVE</strong> (expires ${escapeHtml(supportExpiresAt || '')}). Diagnostics never include note titles, paths or content.` : 'Support Mode is <strong>OFF</strong> (default).'}</p>
+    <div class="row">
+      <button class="secondary" type="button" id="enableSupportBtn">Enable Support Mode (60 min)</button>
+      <button class="danger" type="button" id="revokeSupportBtn">Revoke Support Mode</button>
+      <button class="secondary" type="button" id="copyDiagBtn">Copy Safe Diagnostics</button>
+    </div>
+    <pre id="supportOut" style="display:none"></pre>
+  </div>
+</details>
 
 <script>
 const postJson = async (url, body) => {
@@ -391,9 +434,9 @@ if (rotateBtn) rotateBtn.onclick = async () => {
     currentSyncToken = r.data.sync_token;
     if (r.data.pairing_uri) document.getElementById('pairLink').setAttribute('href', r.data.pairing_uri);
     if (r.data.qr_svg) document.getElementById('qrBox').innerHTML = r.data.qr_svg;
-    alert('Device sync token rotated. Re-pair Obsidian devices with the updated link or QR code.');
+    alert('Device key rotated. Re-pair Obsidian devices with the updated button or QR code.');
   } else {
-    alert(r.data.error || 'Could not rotate device token.');
+    alert(r.data.error || 'Could not rotate device key.');
   }
 };
 
@@ -419,17 +462,54 @@ checkUpdates();
 document.getElementById('importBtn').onclick = async () => {
   const input = document.getElementById('importFiles');
   const out = document.getElementById('importOut');
-  const folder = document.getElementById('importFolder').value.trim() || 'Imported';
-  if (!input.files || !input.files.length) { out.style.display = 'block'; out.textContent = 'Select at least one .md, .html or .txt file first.'; return; }
-  out.style.display = 'block'; out.textContent = 'Importing ' + input.files.length + ' file(s)...';
-  const batch = [];
+  const folder = document.getElementById('importFolder').value.trim() || 'Apple Notes';
+  if (!input.files || !input.files.length) { out.style.display = 'block'; out.textContent = 'Select at least one note, photo or PDF first.'; return; }
+  out.style.display = 'block';
+  out.textContent = 'Importing ' + input.files.length + ' file(s)...';
+  const noteBatch = [];
+  const binaryFiles = [];
+  const skipped = [];
   for (const f of Array.from(input.files).slice(0, 50)) {
-    const ext = (f.name.split('.').pop() || 'md').toLowerCase();
-    const format = ext === 'html' || ext === 'htm' ? 'html' : ext === 'txt' ? 'txt' : 'md';
-    batch.push({ filename: f.name, content: await f.text(), format, folder });
+    const ext = (f.name.split('.').pop() || '').toLowerCase();
+    if (ext === 'mp4' || ext === 'mov' || ext === 'avi' || ext === 'mkv') {
+      skipped.push({ filename: f.name, reason: 'Video skipped — keep videos in Apple Photos so your vault stays fast and free.' });
+    } else if (['md', 'markdown', 'html', 'htm', 'txt'].includes(ext)) {
+      const format = ext === 'html' || ext === 'htm' ? 'html' : ext === 'txt' ? 'txt' : 'md';
+      noteBatch.push({ filename: f.name, content: await f.text(), format, folder });
+    } else {
+      binaryFiles.push(f);
+    }
   }
-  const r = await postJson('/setup/import', { files: batch });
-  out.textContent = JSON.stringify(r.data, null, 2);
+  const summary = { notes_imported: 0, attachments_imported: 0, imported: [], skipped };
+  if (noteBatch.length) {
+    const r = await postJson('/setup/import', { files: noteBatch });
+    if (r.ok) {
+      summary.notes_imported = r.data.imported_count || 0;
+      summary.imported.push(...(r.data.imported || []));
+      summary.skipped.push(...(r.data.skipped || []));
+    } else {
+      summary.skipped.push({ filename: 'notes batch', reason: r.data.error || 'Import failed.' });
+    }
+  }
+  for (const f of binaryFiles) {
+    if (f.size > ${MAX_ATTACHMENT_BYTES}) {
+      summary.skipped.push({ filename: f.name, reason: 'Over 10 MB limit — keep large files in Apple Photos or cloud drive.' });
+      continue;
+    }
+    const res = await fetch('/setup/import-attachment?filename=' + encodeURIComponent(f.name) + '&folder=' + encodeURIComponent(folder), {
+      method: 'POST',
+      headers: { 'Content-Type': f.type || 'application/octet-stream', 'X-Setup-Action': '1' },
+      body: await f.arrayBuffer(),
+    });
+    const d = await res.json().catch(() => ({}));
+    if (res.ok && d.path) {
+      summary.attachments_imported++;
+      summary.imported.push(d.path);
+    } else {
+      summary.skipped.push({ filename: f.name, reason: d.error || 'Unsupported file type.' });
+    }
+  }
+  out.textContent = JSON.stringify(summary, null, 2);
 };
 
 document.getElementById('qBtn').onclick = async () => {
@@ -473,10 +553,10 @@ document.getElementById('copyDiagBtn').onclick = async () => {
 const triggerBtn = document.getElementById('triggerUpdateBtn');
 if (triggerBtn) triggerBtn.onclick = async () => {
   const r = await postJson('/setup/trigger-update', {});
-  alert(r.ok ? 'Server update triggered! Cloudflare will back up your manifest, run migrations, deploy and verify health.' : (r.data.error || 'Could not trigger update.'));
+  alert(r.ok ? 'Server update triggered! Cloudflare will back up your vault, run migrations, deploy and verify health.' : (r.data.error || 'Could not trigger update.'));
 };
 </script>`;
-  return renderLayout('Guided Wizard', body);
+  return renderLayout('Guided Setup', body);
 }
 
 export async function handleSetupRoute(
@@ -496,12 +576,12 @@ export async function handleSetupRoute(
     if (path === '/setup/seal' && request.method === 'POST') {
       assertSameOriginPost(request, url.origin);
       const existing = await runtime.env.OAUTH_KV.get(SEALED_CONFIG_KEY);
-      if (existing) throw new HttpError(409, 'Vault is already sealed. Sign in with your Owner Password.');
+      if (existing) throw new HttpError(409, 'Vault is already sealed. Sign in with your Private Password.');
       const form = await request.formData();
-      const vaultName = String(form.get('vault_name') || 'My Vault').trim().slice(0, 80) || 'My Vault';
+      const vaultName = String(form.get('vault_name') || 'My Notes').trim().slice(0, 80) || 'My Notes';
       const ownerPassword = String(form.get('owner_password') || '').trim();
       if (isPlaceholderSecret(ownerPassword)) {
-        throw new HttpError(400, 'Choose a real random Owner Password of at least 32 characters (placeholder values are not allowed).');
+        throw new HttpError(400, 'Choose a real random Private Password of at least 32 characters (placeholder values are not allowed).');
       }
       const sealed: SealedConfig = {
         publicUrl: url.origin,
@@ -533,7 +613,7 @@ export async function handleSetupRoute(
     const form = await request.formData();
     const password = String(form.get('password') || '').trim();
     if (!(await secretMatches(password, runtime.env.OWNER_PASSWORD))) {
-      return renderLoginPage('Incorrect Owner Password. Please try again.');
+      return renderLoginPage('Incorrect Private Password. Please try again.');
     }
     const sessionToken = randomHex(32);
     await runtime.env.OAUTH_KV.put(SESSION_PREFIX + (await digest(sessionToken)), '1', { expirationTtl: 7200 });
@@ -563,7 +643,7 @@ export async function handleSetupRoute(
   const authed = await verifySession(request, runtime.env);
   if (!authed) {
     if (path === '/setup' && request.method === 'GET') return renderLoginPage();
-    throw new HttpError(401, 'Sign in to /setup with your Owner Password.');
+    throw new HttpError(401, 'Sign in to /setup with your Private Password.');
   }
 
   if (path === '/setup' && request.method === 'GET') {
@@ -576,7 +656,7 @@ export async function handleSetupRoute(
   if (path === '/setup/rotate-token' && request.method === 'POST') {
     assertSameOriginPost(request, origin);
     const raw = await runtime.env.OAUTH_KV.get(SEALED_CONFIG_KEY);
-    if (!raw) throw new HttpError(400, 'Device sync token is managed via Wrangler secrets. Rotate with wrangler secret put SYNC_TOKEN.');
+    if (!raw) throw new HttpError(400, 'Device key is managed via Cloudflare secrets. Rotate with wrangler secret put SYNC_TOKEN.');
     const sealed = JSON.parse(raw) as SealedConfig;
     const nextToken = randomHex(32);
     sealed.syncToken = nextToken;
@@ -639,6 +719,31 @@ export async function handleSetupRoute(
     return Response.json({ imported_count: imported.length, imported, skipped, indexing_queued: imported.length > 0 });
   }
 
+  if (path === '/setup/import-attachment' && request.method === 'POST') {
+    assertSameOriginPost(request, origin);
+    const vault = openVault(runtime.env);
+    if (!(vault instanceof R2Vault)) {
+      throw new HttpError(400, 'Image and PDF sync requires R2 storage.');
+    }
+    const rawName = url.searchParams.get('filename') || '';
+    const folder = url.searchParams.get('folder') || 'Apple Notes';
+    const targetPath = sanitiseAttachmentFilename(rawName, folder);
+    if (!targetPath || !attachmentMeta(targetPath)) {
+      throw new HttpError(400, 'Unsupported file type (videos are intentionally excluded; keep videos in Apple Photos).');
+    }
+    const buf = new Uint8Array(await request.arrayBuffer());
+    if (buf.byteLength > MAX_ATTACHMENT_BYTES) {
+      throw new HttpError(413, 'File exceeds the 10 MiB limit. Keep large media in Apple Photos or cloud drive.');
+    }
+    let existingSha: string | null = null;
+    const listed = await vault.listAttachments();
+    const prior = listed.attachments.find(a => a.path === targetPath);
+    if (prior) existingSha = prior.sha;
+    const saved = await vault.writeAttachment(targetPath, buf, request.headers.get('Content-Type'), existingSha);
+    requestSync(runtime.env, ctx);
+    return Response.json(saved);
+  }
+
   if (path === '/setup/search' && request.method === 'POST') {
     assertSameOriginPost(request, origin);
     const { query } = z.object({ query: z.string().trim().min(1).max(500) }).parse(await request.json());
@@ -680,15 +785,12 @@ export async function handleSetupRoute(
     if (hookUrl.protocol !== 'https:' || !hookUrl.hostname.endsWith('cloudflare.com')) {
       throw new HttpError(400, 'Deploy Hook URL must be an HTTPS Cloudflare endpoint.');
     }
-    // Back up R2 manifest before triggering remote rebuild.
     if (runtime.env.STORAGE_BACKEND === 'r2' && runtime.env.VAULT_R2) {
-      const vault = new R2Vault(runtime.env);
       const manifestObj = await runtime.env.VAULT_R2.get('vault/manifest.json');
       if (manifestObj) {
         const snapKey = `vault/backups/pre-update-v${APP_VERSION}-${Date.now()}.json`;
         await runtime.env.VAULT_R2.put(snapKey, await manifestObj.text());
       }
-      void vault;
     }
     const res = await fetch(hookUrl.toString(), { method: 'POST' });
     if (!res.ok) throw new HttpError(502, 'Could not trigger Cloudflare Deploy Hook.');

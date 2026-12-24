@@ -128,8 +128,22 @@ describe('R2 binary attachments and metadata-only search indexing', () => {
       await syncAttachments(mac.local, remote, mac.state, async () => {});
       const conflictRun = await syncAttachments(iphone.local, remote, iphone.state, async () => {});
       expect(conflictRun.conflicts).toEqual(['Scans/Ticket.pdf']);
+      expect(iphone.state.conflicts?.['Scans/Ticket.pdf']).toContain('Semantic Engine Conflicts');
       expect(new TextDecoder().decode(iphone.files.get('Scans/Ticket.pdf')!)).toBe('PDF-IPHONE-V2');
       expect(new TextDecoder().decode(iphone.conflicts.get('Scans/Ticket.pdf')!)).toBe('PDF-MAC-V2');
+
+      // Image protection: if Mac deletes an image remotely while iPhone edited it locally, iPhone keeps its local image and records a visible conflict.
+      mac.files.set('Photos/Receipt.jpg', toBuf('JPG-V1'));
+      await syncAttachments(mac.local, remote, mac.state, async () => {});
+      await syncAttachments(iphone.local, remote, iphone.state, async () => {});
+      mac.files.delete('Photos/Receipt.jpg');
+      mac.state.deleted.push('Photos/Receipt.jpg');
+      await syncAttachments(mac.local, remote, mac.state, async () => {});
+      iphone.files.set('Photos/Receipt.jpg', toBuf('JPG-IPHONE-CROPPED'));
+      const imgConflict = await syncAttachments(iphone.local, remote, iphone.state, async () => {});
+      expect(imgConflict.conflicts).toContain('Photos/Receipt.jpg');
+      expect(iphone.state.conflicts?.['Photos/Receipt.jpg']).toContain('local file was kept safe');
+      expect(new TextDecoder().decode(iphone.files.get('Photos/Receipt.jpg')!)).toBe('JPG-IPHONE-CROPPED');
     } finally {
       await h.close();
     }

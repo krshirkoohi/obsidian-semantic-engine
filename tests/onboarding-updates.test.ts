@@ -128,7 +128,7 @@ describe('non-developer onboarding, Apple Notes import, privacy boundary and upd
       expect(dashHtml).toContain(FRESH_ORIGIN + '/mcp');
       expect(dashHtml).toContain('Cloudflare Free Tier');
 
-      // 4. Import Apple Notes HTML export + Markdown note + oversized file via /setup/import.
+      // 4. Import Apple Notes HTML export + photo attachment + oversized file via /setup.
       const appleNoteHtml = `
         <html><body>
           <h1>Lisbon Summer Plan</h1>
@@ -155,7 +155,24 @@ describe('non-developer onboarding, Apple Notes import, privacy boundary and upd
       expect(importJson.imported).toEqual(['Apple Notes/Lisbon Summer Plan.md']);
       expect(importJson.skipped.map(s => s.filename)).toEqual(['TooHuge.md']);
 
-      // Index imported notes and ask first semantic question right in /setup!
+      // Upload a photo from Apple Notes via /setup/import-attachment and verify video rejection.
+      const imgBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0, 1, 2, 3]);
+      const imgRes = await h.call('/setup/import-attachment?filename=' + encodeURIComponent('Alfama Tram Photo.png') + '&folder=' + encodeURIComponent('Apple Notes'), {
+        method: 'POST',
+        headers: { Origin: FRESH_ORIGIN, Cookie: sessionCookie, 'Content-Type': 'image/png' },
+        body: imgBytes,
+      });
+      expect(imgRes.status).toBe(200);
+      expect(await imgRes.json()).toMatchObject({ path: 'Apple Notes/Alfama Tram Photo.png', type: 'Image' });
+
+      const videoImportRes = await h.call('/setup/import-attachment?filename=Clip.mov&folder=Apple%20Notes', {
+        method: 'POST',
+        headers: { Origin: FRESH_ORIGIN, Cookie: sessionCookie, 'Content-Type': 'video/quicktime' },
+        body: new Uint8Array([1, 2, 3]),
+      });
+      expect(videoImportRes.status).toBe(400);
+
+      // Index imported notes and photo metadata, then ask first semantic question right in /setup!
       expect((await h.sync()).complete).toBe(true);
       const searchRes = await h.call('/setup/search', {
         method: 'POST',
@@ -166,6 +183,16 @@ describe('non-developer onboarding, Apple Notes import, privacy boundary and upd
       const searchData = await searchRes.json() as { results: { id: string; text: string }[] };
       expect(searchData.results[0]?.id).toBe('Apple Notes/Lisbon Summer Plan.md');
       expect(searchData.results[0]?.text).toContain('- [x] Renew passport');
+
+      // Photo is discoverable by title + file type retrieval hint without exposing binary contents!
+      const photoSearch = await h.call('/setup/search', {
+        method: 'POST',
+        headers: { Origin: FRESH_ORIGIN, Cookie: sessionCookie, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: 'Alfama Tram Photo Image' }),
+      });
+      const photoData = await photoSearch.json() as { results: { id: string; text: string }[] };
+      expect(photoData.results[0]?.id).toBe('Apple Notes/Alfama Tram Photo.png');
+      expect(photoData.results[0]?.text).toContain('Retrieval hint: this is a Image file');
 
       // 5. Privacy boundary: Support Mode is OFF by default, opt-in diagnostics contain ZERO note content/titles/paths, and revoke works instantly.
       expect((await h.call('/support/diagnostics')).status).toBe(401);
@@ -182,9 +209,10 @@ describe('non-developer onboarding, Apple Notes import, privacy boundary and upd
       });
       expect(diagRes.status).toBe(200);
       const diagText = await diagRes.text();
-      const diag = JSON.parse(diagText) as { note_count: number; indexed_notes: number; privacy_notice: string };
+      const diag = JSON.parse(diagText) as { note_count: number; attachment_count: number; indexed_notes: number; privacy_notice: string };
       expect(diag.note_count).toBe(1);
-      expect(diag.indexed_notes).toBe(1);
+      expect(diag.attachment_count).toBe(1);
+      expect(diag.indexed_notes).toBe(2);
       expect(diagText).not.toContain('Lisbon');
       expect(diagText).not.toContain('Alfama');
       expect(diagText).not.toContain('Apple Notes');

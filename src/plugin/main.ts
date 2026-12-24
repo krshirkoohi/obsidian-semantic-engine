@@ -1,5 +1,5 @@
 import { Notice, Plugin, PluginSettingTab, Setting, TFile, requestUrl, normalizePath, Modal } from 'obsidian';
-import { APP_VERSION, CONFLICT_FOLDER, digest, endpoint, included, includedAttachment, HttpError, type NoteContent, type RemoteAttachment, type RemoteNote } from '../shared';
+import { APP_VERSION, attachmentMeta, CONFLICT_FOLDER, digest, digestBytes, endpoint, included, includedAttachment, HttpError, type NoteContent, type RemoteAttachment, type RemoteNote } from '../shared';
 import { conflictSourcePath, emptyState, syncVault, deliveryReceipt, type Delivery, type LocalVault, type RemoteVault, type SyncProgress, type SyncState } from './sync';
 import { attachmentConflictPath, emptyAttachmentState, syncAttachments, type AttachmentSyncState, type LocalBinaryVault, type RemoteBinaryVault } from './attachments';
 import { applyPluginUpdate, checkLatestPluginRelease, type UpdateCheckResult } from './updater';
@@ -51,6 +51,7 @@ export default class SemanticEnginePlugin extends Plugin {
     this.attachmentState = {
       files: rawAtt?.files && typeof rawAtt.files === 'object' ? rawAtt.files : {},
       deleted: Array.isArray(rawAtt?.deleted) ? rawAtt.deleted : [],
+      conflicts: rawAtt?.conflicts && typeof rawAtt.conflicts === 'object' ? rawAtt.conflicts : {},
     };
   }
 
@@ -281,11 +282,21 @@ export default class SemanticEnginePlugin extends Plugin {
         const f = this.app.vault.getAbstractFileByPath(path);
         return f instanceof TFile ? this.app.vault.readBinary(f) : null;
       },
-      writeBinary: async (path, data) => {
+      writeBinary: async (path, data, expectedSha) => {
         this.suppress.add(path);
         try {
           const f = this.app.vault.getAbstractFileByPath(path);
-          if (f instanceof TFile) {
+          if (expectedSha === null) {
+            if (f) throw new Error('A local image or file appeared during sync. Retry to compare both copies.');
+            await this.folders(path);
+            await this.app.vault.createBinary(normalizePath(path), data);
+          } else if (f instanceof TFile) {
+            if (expectedSha) {
+              const current = await this.app.vault.readBinary(f);
+              if ((await digestBytes(current)) !== expectedSha) {
+                throw new Error('The local image or file changed during sync. Retry.');
+              }
+            }
             await this.app.vault.modifyBinary(f, data);
           } else {
             await this.folders(path);
@@ -293,9 +304,15 @@ export default class SemanticEnginePlugin extends Plugin {
           }
         } finally { this.suppress.delete(path); }
       },
-      trash: async path => {
+      trash: async (path, expectedSha) => {
         const f = this.app.vault.getAbstractFileByPath(path);
         if (!(f instanceof TFile)) return;
+        if (expectedSha) {
+          const current = await this.app.vault.readBinary(f);
+          if ((await digestBytes(current)) !== expectedSha) {
+            throw new Error('The local image or file changed during sync. Kept safely.');
+          }
+        }
         this.suppress.add(path);
         try { await this.app.vault.trash(f, false); } finally { this.suppress.delete(path); }
       },
@@ -425,31 +442,34 @@ export default class SemanticEnginePlugin extends Plugin {
           }
         }
       );
-      let attPushed = 0, attPulled = 0, attDeleted = 0;
+      let attPushed = 0, attPulled = 0, attDeleted = 0, attConflicts = 0, attTransient = 0;
       if (config.attachments) {
         const attRes = await syncAttachments(this.localBinary(), this.remoteBinary(), this.attachmentState, () => this.checkpointAttachments(), this.excluded);
         attPushed = attRes.pushed; attPulled = attRes.pulled; attDeleted = attRes.deleted;
+        attConflicts = attRes.conflicts.length; attTransient = attRes.transient.length;
       }
       if (result.pushed || result.deleted || attPushed || attDeleted) await this.api('/api/sync', 'POST', {});
       let receiptPending = false;
       if (config.delivery_receipts) {
         try { receiptPending = (await this.acknowledgeDeliveries()) > 0; } catch { receiptPending = true; }
       }
+      const totalConflicts = result.conflicts.length + attConflicts;
+      const totalTransient = result.transient.length + attTransient;
       this.lastSyncAt = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-      this.lastError = result.transient.length ? `${result.transient.length} note(s) waiting for stable connection.` : null;
+      this.lastError = totalTransient ? `${totalTransient} item(s) waiting for stable connection.` : null;
       this.setStatus(
-        result.conflicts.length
-          ? `${result.conflicts.length} notes need attention`
-          : result.transient.length
+        totalConflicts
+          ? `${totalConflicts} notes need attention`
+          : totalTransient
             ? 'Waiting for connection (saved locally)'
             : receiptPending
               ? 'Synced (receipts pending)'
               : 'Synced'
       );
-      if (notify || result.conflicts.length) {
-        const retryNote = result.transient.length ? ` ${result.transient.length} queued for retry.` : '';
-        const attNote = attPushed || attPulled || attDeleted ? ` Attachments: ${attPushed} up, ${attPulled} down.` : '';
-        new Notice(`Semantic Engine: ${result.pushed} uploaded, ${result.pulled} downloaded, ${result.deleted} deleted.${attNote} ${result.conflicts.length} notes need attention.${retryNote}`);
+      if (notify || totalConflicts) {
+        const retryNote = totalTransient ? ` ${totalTransient} queued for retry.` : '';
+        const attNote = attPushed || attPulled || attDeleted ? ` Files: ${attPushed} up, ${attPulled} down.` : '';
+        new Notice(`Semantic Engine: ${result.pushed} uploaded, ${result.pulled} downloaded, ${result.deleted} deleted.${attNote} ${totalConflicts} items need attention.${retryNote}`);
       }
     } catch (e) {
       this.lastError = e instanceof Error ? e.message : 'Sync failed.';
@@ -582,6 +602,68 @@ export default class SemanticEnginePlugin extends Plugin {
       this.schedule();
     }
   }
+
+  async resolveAttachmentPath(path: string, choice: 'local' | 'remote'): Promise<boolean> {
+    this.attachmentState.conflicts ??= {};
+    if (!this.attachmentState.conflicts[path]) return false;
+    if (this.busy) { new Notice('Wait for sync to finish.'); return false; }
+    this.busy = true;
+    try {
+      const f = this.app.vault.getAbstractFileByPath(path);
+      const meta = attachmentMeta(path);
+      if (!meta) throw new Error('Unsupported attachment type.');
+      let remoteFile: { sha: string; data: ArrayBuffer } | null = null;
+      try { remoteFile = await this.remoteBinary().read(path); } catch (e) {
+        if (!(e instanceof HttpError && e.status === 404)) throw e;
+      }
+      if (f instanceof TFile) {
+        const localBytes = await this.app.vault.readBinary(f);
+        const localSha = await digestBytes(localBytes);
+        if (remoteFile) await this.localBinary().conflictBinary(path, remoteFile.data, remoteFile.sha);
+        if (choice === 'local') {
+          const saved = await this.remoteBinary().write(path, localBytes, meta.mime, remoteFile ? remoteFile.sha : null);
+          this.attachmentState.files[path] = { sha: saved.sha, size: saved.size };
+          this.attachmentState.deleted = this.attachmentState.deleted.filter(p => p !== path);
+          delete this.attachmentState.conflicts[path];
+          await this.checkpointAttachments();
+          await this.api('/api/sync', 'POST', {});
+          new Notice('Kept this device copy and uploaded safely.');
+          return true;
+        }
+        await this.localBinary().conflictBinary(path, localBytes, localSha);
+        if (remoteFile) {
+          await this.localBinary().writeBinary(path, remoteFile.data, localSha);
+          this.attachmentState.files[path] = { sha: remoteFile.sha, size: remoteFile.data.byteLength };
+        } else {
+          await this.localBinary().trash(path, localSha);
+          delete this.attachmentState.files[path];
+        }
+        this.attachmentState.deleted = this.attachmentState.deleted.filter(p => p !== path);
+        delete this.attachmentState.conflicts[path];
+        await this.checkpointAttachments();
+        new Notice('Applied cloud copy (local backup kept in Semantic Engine Conflicts).');
+        return true;
+      }
+      if (remoteFile) {
+        await this.localBinary().writeBinary(path, remoteFile.data, null);
+        this.attachmentState.files[path] = { sha: remoteFile.sha, size: remoteFile.data.byteLength };
+        this.attachmentState.deleted = this.attachmentState.deleted.filter(p => p !== path);
+        delete this.attachmentState.conflicts[path];
+        await this.checkpointAttachments();
+        new Notice('Restored cloud image/file to this device.');
+        return true;
+      }
+      delete this.attachmentState.conflicts[path];
+      await this.checkpointAttachments();
+      return true;
+    } catch (e) {
+      new Notice(e instanceof Error ? e.message : 'Could not resolve attachment conflict.');
+      return false;
+    } finally {
+      this.busy = false;
+      this.schedule();
+    }
+  }
 }
 
 class StatusModal extends Modal {
@@ -647,6 +729,32 @@ class StatusModal extends Modal {
       }
     }
 
+    const attConflicts = Object.entries(this.plugin.attachmentState.conflicts || {});
+    if (attConflicts.length) {
+      contentEl.createEl('h3', { text: `Images & files needing attention (${attConflicts.length})` });
+      for (const [path, reason] of attConflicts) {
+        const card = contentEl.createDiv({ cls: 'semantic-engine-card' });
+        card.createEl('p', { text: path, cls: 'semantic-engine-strong' });
+        card.createEl('p', { text: reason, cls: 'semantic-engine-muted' });
+        const row = card.createDiv({ cls: 'semantic-engine-actions' });
+        const localExists = this.app.vault.getAbstractFileByPath(path) instanceof TFile;
+        if (localExists) {
+          const openBtn = row.createEl('button', { text: 'Open' });
+          openBtn.addEventListener('click', () => {
+            const f = this.app.vault.getAbstractFileByPath(path);
+            if (f instanceof TFile) { void this.app.workspace.getLeaf(false).openFile(f); this.close(); }
+          });
+          const localBtn = row.createEl('button', { text: 'Keep this device' });
+          localBtn.addEventListener('click', async () => { if (await this.plugin.resolveAttachmentPath(path, 'local')) await this.render(); });
+          const remoteBtn = row.createEl('button', { text: 'Use cloud copy' });
+          remoteBtn.addEventListener('click', async () => { if (await this.plugin.resolveAttachmentPath(path, 'remote')) await this.render(); });
+        } else {
+          const restoreBtn = row.createEl('button', { text: 'Restore cloud copy', cls: 'mod-cta' });
+          restoreBtn.addEventListener('click', async () => { if (await this.plugin.resolveAttachmentPath(path, 'remote')) await this.render(); });
+        }
+      }
+    }
+
     const cloudEl = contentEl.createDiv({ cls: 'semantic-engine-card' });
     cloudEl.createEl('p', { text: 'Checking cloud mirror…', cls: 'semantic-engine-muted' });
     try {
@@ -676,28 +784,28 @@ class EngineSettings extends PluginSettingTab {
     const { containerEl } = this;
     containerEl.empty();
     containerEl.createEl('h2', { text: `Semantic Engine v${APP_VERSION}` });
-    containerEl.createEl('p', { text: 'Connect each device to the same private vault. Only Markdown notes sync. The configured backend keeps note history. Cloudflare processes embeddings. Connected AI clients receive tool results. No data is sent until you enable sync.' });
+    containerEl.createEl('p', { text: 'Keep your notes, photos and PDFs synced across your own devices and privately searchable by ChatGPT. Everything stays inside your own Cloudflare account; nothing is sent until you turn on sync.' });
 
     new Setting(containerEl)
-      .setName('Server URL')
-      .setDesc('Your Cloudflare Worker HTTPS address. Changing to a different server pauses sync.')
+      .setName('Private server address')
+      .setDesc('The HTTPS link from your setup wizard (usually filled automatically when you pair).')
       .addText(t => {
-        t.setValue(this.plugin.settings.server).setPlaceholder('https://your-engine.workers.dev');
+        t.setValue(this.plugin.settings.server).setPlaceholder('https://your-notes.workers.dev');
         t.inputEl.addEventListener('blur', () => {
           void this.plugin.setServer(t.getValue()).catch(e => {
-            if (t.getValue().trim()) new Notice(e instanceof Error ? e.message : 'Invalid server URL.');
+            if (t.getValue().trim()) new Notice(e instanceof Error ? e.message : 'Invalid server address.');
           });
         });
       });
 
     new Setting(containerEl)
-      .setName('Device sync token')
-      .setDesc('Stored on this device only. Separate from the owner connection password used for AI clients.')
+      .setName('Device key')
+      .setDesc('Stored privately on this device only (filled automatically when you pair by link or QR code).')
       .addText(t => { t.inputEl.type = 'password'; t.setValue(this.plugin.token).onChange(v => this.plugin.saveToken(v)); });
 
     new Setting(containerEl)
       .setName('Test connection')
-      .setDesc('Checks server health, device token, backend and cloud index status without modifying notes.')
+      .setDesc('Checks that this device can reach your private server without changing any notes.')
       .addButton(b => b.setButtonText('Test').onClick(async () => {
         b.setDisabled(true); b.setButtonText('Testing…');
         try { new Notice(await this.plugin.testConnection(), 7000); }
@@ -707,21 +815,12 @@ class EngineSettings extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName('Enable sync')
-      .setDesc('Uploads local Markdown and downloads remote changes. First-sync differences create conflict copies. Mobile sync runs while Obsidian is open.')
+      .setDesc('Syncs notes, photos and PDFs (up to 10 MB each). Keep Obsidian open briefly on iPhone after heavy edits so sync finishes.')
       .addToggle(t => t.setValue(this.plugin.settings.enabled).onChange(async v => {
         this.plugin.settings.enabled = v;
         await this.plugin.saveSettings();
         if (v) void this.plugin.sync(true);
       }));
-
-    new Setting(containerEl)
-      .setName('Auto-sync interval (seconds)')
-      .setDesc('How often to check for remote changes while Obsidian is open (30 to 600 seconds).')
-      .addText(t => {
-        t.setValue(String(this.plugin.settings.intervalSeconds || 60)).setPlaceholder('60');
-        t.inputEl.type = 'number';
-        t.inputEl.addEventListener('blur', () => { void this.plugin.setIntervalSeconds(Number(t.getValue())); });
-      });
 
     new Setting(containerEl).setName('Sync now').addButton(b => b.setButtonText('Sync').onClick(() => void this.plugin.sync(true)));
     new Setting(containerEl).setName('Status and conflicts').addButton(b => b.setButtonText('Show status').onClick(() => void this.plugin.showStatus()));
@@ -737,7 +836,7 @@ class EngineSettings extends PluginSettingTab {
 
     const updateSetting = new Setting(containerEl)
       .setName('Check for plugin updates')
-      .setDesc('Verifies SHA-256 checksums, backs up the current version, and rolls back automatically if anything fails.')
+      .setDesc('Verifies file checksums, backs up your current plugin first, and rolls back automatically if anything fails.')
       .addButton(b => b.setButtonText('Check now').onClick(async () => {
         b.setDisabled(true); b.setButtonText('Checking…');
         try {
@@ -778,15 +877,25 @@ class EngineSettings extends PluginSettingTab {
 
     if (this.plugin.settings.server) {
       new Setting(containerEl)
-        .setName('Server wizard, Apple Notes import & Support Mode')
-        .setDesc('Open your private server setup page to pair iPhone by QR, import notes, update the server, or manage Support Mode.')
+        .setName('Open browser setup wizard')
+        .setDesc('Pair iPhone by QR code, bring in Apple Notes & photos, check server updates, or enable Support Mode.')
         .addButton(b => b.setButtonText('Open /setup').onClick(() => {
           window.open(`${this.plugin.settings.server}/setup`, '_blank', 'noopener');
         }));
     }
 
-    containerEl.createEl('p', { text: `Device ID: ${this.plugin.deviceId()}`, cls: 'semantic-engine-muted' });
-    containerEl.createEl('p', { text: 'Do not run another bidirectional sync service over these notes at the same time. Attachments, Canvas files, hidden folders and Semantic Engine Conflicts are excluded.' });
+    const adv = containerEl.createEl('details', { cls: 'semantic-engine-advanced' });
+    adv.createEl('summary', { text: 'Advanced settings & limits' });
+    new Setting(adv)
+      .setName('Auto-sync interval (seconds)')
+      .setDesc('How often to check for changes while Obsidian is open (30 to 600 seconds).')
+      .addText(t => {
+        t.setValue(String(this.plugin.settings.intervalSeconds || 60)).setPlaceholder('60');
+        t.inputEl.type = 'number';
+        t.inputEl.addEventListener('blur', () => { void this.plugin.setIntervalSeconds(Number(t.getValue())); });
+      });
+    adv.createEl('p', { text: `Device ID: ${this.plugin.deviceId()}`, cls: 'semantic-engine-muted' });
+    adv.createEl('p', { text: 'Do not run iCloud Drive, Dropbox or Obsidian Sync over this same vault folder. Videos, hidden folders, Private/, Templates/ and Semantic Engine Conflicts/ stay local only.', cls: 'semantic-engine-muted' });
   }
 }
 

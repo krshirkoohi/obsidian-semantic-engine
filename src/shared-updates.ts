@@ -250,3 +250,19 @@ export function sanitiseImportFilename(rawName: string, folder = 'Imported'): st
   const safeBase = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(base) ? `${base} Note` : base;
   return cleanFolder ? `${cleanFolder}/${safeBase}.md` : `${safeBase}.md`;
 }
+
+export function sanitiseAttachmentFilename(rawName: string, folder = 'Imported'): string | null {
+  const cleanFolder = folder.replace(/^\/+|\/+$/g, '').trim();
+  const leaf = rawName.normalize('NFC').split(/[/\\]/).pop() || '';
+  const dot = leaf.lastIndexOf('.');
+  if (dot <= 0 || dot === leaf.length - 1) return null;
+  const ext = leaf.slice(dot + 1).toLowerCase();
+  const base = leaf
+    .slice(0, dot)
+    .replace(/[:*?"<>|\x00-\x1f\x7f]/g, ' ')
+    .replace(/^\.+|\.+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim() || 'Attachment';
+  const safeBase = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(base) ? `${base} File` : base;
+  return cleanFolder ? `${cleanFolder}/${safeBase}.${ext}` : `${safeBase}.${ext}`;
+}

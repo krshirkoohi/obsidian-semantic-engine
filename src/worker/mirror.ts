@@ -54,10 +54,10 @@ async function indexAttachment(env: Env, att: RemoteAttachment, commit: string) 
   const filename = att.path.split('/').pop() || att.path;
   const title = filename.replace(/\.[^.]+$/, '') || filename;
   const folder = att.path.includes('/') ? att.path.slice(0, att.path.lastIndexOf('/')) : '';
-  const summary = `${title} (${att.type} attachment${folder ? ` in ${folder}` : ''}, ${formatBytes(att.size)}). Stored in vault; binary contents are not indexed.`;
+  const summary = `${title} (${att.type} attachment${folder ? ` in ${folder}` : ''}, ${formatBytes(att.size)}). Retrieval hint: this is a ${att.type} file (${att.mime}) stored safely in the vault; binary contents are private and not indexed. Share the Obsidian link so the user can open it directly.`;
   const chunkId = await digest(`${att.path}\x00${att.sha}\x000`);
   const tags = [att.type.toLowerCase(), 'attachment'];
-  const props = { attachment: true, file_type: att.type, mime: att.mime, size_bytes: att.size };
+  const props = { attachment: true, file_type: att.type, mime: att.mime, size_bytes: att.size, retrieval_hint: `File of type ${att.type}; contents not indexed` };
   const vectors = await embed(env, [`${title.slice(0, 80)}\n${att.type} attachment\n${summary}`]);
   await env.VECTORIZE.upsert([{ id: chunkId, values: vectors[0] }]);
   await env.DB.batch([

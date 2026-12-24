@@ -8,12 +8,18 @@ This repository contains an Obsidian desktop/mobile plugin, a Cloudflare Worker,
 
 The R2 deployment, tracked MCP writes, revision recovery and native OAuth connection are verified live on Cloudflare. See [write delivery](docs/WRITE-DELIVERY.md) and [verification](docs/VERIFICATION.md).
 
-## Start here
+## Start here (Coming from Apple Notes? No coding needed)
+
+Your notes, photos and PDFs live in **your own private Cloudflare account** (think of Cloudflare as your own private iCloud locker where only you hold the keys, and ChatGPT can search your notes privately).
+
+- **Option 1 — Let an AI agent set it up for you (easiest):** Open [Moving from Apple Notes (Beginner Guide)](docs/APPLE-NOTES-START.md) and paste the single setup prompt into **Muse**, **Hark Pro**, **ChatGPT Agent** or **Claude**. It walks you through creating a free Cloudflare account, deploying, importing Apple Notes + photos/PDFs, pairing your iPhone by QR, and connecting ChatGPT.
+- **Option 2 — One-click Deploy to Cloudflare (zero terminal, ~10 minutes):**
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/krshirkoohi/obsidian-semantic-engine)
 
-- **Non-developer 10-minute setup (zero terminal):** Click **Deploy to Cloudflare** above, then open `/setup` on your deployed URL to seal your private password, pair Mac/iPhone by QR, import Markdown or Apple Notes, and connect ChatGPT. See [10-minute onboarding & updates](docs/ONBOARDING.md) and [Everyday Use Guide](docs/DAILY-USE.md).
-- **Local desktop wizard / Setup MCP:** [Guided Setup Wizard & Setup MCP](docs/GUIDED-SETUP.md) (`npm run setup`, double-click `Install Semantic Engine.command`, or `npm run setup:mcp`).
+Click the button above, then open your new `workers.dev` link to follow the 4-step `/setup` wizard. See [Moving from Apple Notes](docs/APPLE-NOTES-START.md), [10-minute onboarding & updates](docs/ONBOARDING.md) and [Everyday Use Guide](docs/DAILY-USE.md).
+
+- **Local desktop wizard / Setup MCP (optional):** [Guided Setup Wizard & Setup MCP](docs/GUIDED-SETUP.md) (`npm run setup` or `Install Semantic Engine.command`).
 - **Anyone receiving a configured server:** [Install in Obsidian](docs/INSTALL.md), then [Connect ChatGPT](docs/CHATGPT.md).
 - **Manual / CLI server setup:** [Cloudflare R2 setup](docs/R2.md) or [private GitHub setup](docs/DEPLOY.md).
 - **Download:** [GitHub releases](https://github.com/krshirkoohi/obsidian-semantic-engine/releases), including the three Obsidian plugin files, an installation ZIP and checksums. For an unreleased version, build the ZIP locally.
@@ -46,7 +52,8 @@ The code repository and each owner's private vault are separate. R2 or GitHub ho
 
 ## Boundaries
 
-- **Markdown only.** Attachments, Canvas files, hidden folders and application settings do not sync.
+- **Notes + lightweight attachments (up to 10 MiB each):** Markdown notes (up to 256 KiB) plus photos, PDFs, short audio memos, Canvas and Office documents (up to 10 MiB) sync safely across devices via R2. For attachments, only the filename and file type retrieval hint are indexed; binary contents are never read or sent to AI.
+- **Videos stay local:** Keep video files (`.mp4`, `.mov`) and large media libraries in Apple Photos or cloud drive so your vault stays fast and inside Cloudflare's free 10 GB R2 tier. Hidden folders, `Private/`, `Templates/` and `Semantic Engine Conflicts/` stay strictly local.
 - Mobile sync runs while Obsidian is open. Cloudflare remains available when devices sleep.
 - Use one sync system for these notes. Other services rewriting the same files can cause conflicts.
 - An empty new device downloads notes; it never requests deletion of the remote vault.
