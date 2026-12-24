@@ -247,6 +247,10 @@ export class DurableVaultClient implements TrackedR2Vault {
     return this.json<{ key: string; checksum: string; head_seq: number; heads_count: number; operations_count: number }>('/export-snapshot', 'POST');
   }
 
+  async rebuildFromBackupSnapshot(key: string) {
+    return this.json<{ rebuilt: true; head_seq: number; heads_count: number; operations_count: number }>('/rebuild-snapshot', 'POST', { key });
+  }
+
   async stats() {
     return this.json<Record<string, unknown>>('/stats');
   }

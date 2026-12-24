@@ -24,6 +24,7 @@ export default class SemanticEnginePlugin extends Plugin {
   status = 'Not connected';
   lastSyncAt: string | null = null;
   lastError: string | null = null;
+  lastSkippedAttachments: string[] = [];
   private rerun = false;
   private statusEl!: HTMLElement;
   private timer: number | undefined;
@@ -474,10 +475,21 @@ export default class SemanticEnginePlugin extends Plugin {
     };
   }
 
+  pendingLocalChanges(): number {
+    return (this.state.dirty?.length || 0) + (this.state.deleted?.length || 0) + Object.keys(this.state.pendingRenames || {}).length;
+  }
+
   async sync(notify = false) {
     if (this.busy) { this.rerun = true; return; }
     if (!this.settings.enabled) {
       if (notify) new Notice('Enable sync in Semantic Engine settings after reviewing the server and exclusions.');
+      return;
+    }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      const queued = this.pendingLocalChanges();
+      this.lastError = null;
+      this.setStatus(queued ? `Offline (${queued} queued locally)` : 'Offline (saved locally)');
+      if (notify) new Notice(queued ? `Semantic Engine: Offline. ${queued} local change(s) queued to sync when back online.` : 'Semantic Engine: Offline. Local notes are safe.');
       return;
     }
     this.busy = true;
@@ -530,6 +542,7 @@ export default class SemanticEnginePlugin extends Plugin {
         const attRes = await syncAttachments(this.localBinary(), this.remoteBinary(), this.attachmentState, () => this.checkpointAttachments(), this.excluded);
         attPushed = attRes.pushed; attPulled = attRes.pulled; attDeleted = attRes.deleted; attSkipped = attRes.skipped;
       }
+      this.lastSkippedAttachments = attSkipped;
       if (result.pushed || result.deleted || attPushed || attDeleted) await this.api('/api/sync', 'POST', {});
       let receiptPending = false;
       if (config.delivery_receipts) {

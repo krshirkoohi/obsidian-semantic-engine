@@ -70,7 +70,8 @@
     "VAULT_NAME": "My Vault",
     "EXCLUDED_PREFIXES": "Private\nTemplates",
     "ENABLE_CHATGPT_WRITES": "false",
-    "STORAGE_BACKEND": "r2"
+    "STORAGE_BACKEND": "r2",
+    "VAULT_ENGINE": "do"
   },
   "r2_buckets": [
     {

@@ -61,6 +61,13 @@ async function routes(request: Request, env: Env, ctx: ExecutionContext): Promis
     if (env.STORAGE_BACKEND !== 'r2' || !env.VAULT) throw new HttpError(400, 'Backup snapshots require R2 and VaultCoordinator.');
     return Response.json(await new DurableVaultClient(env).exportBackupSnapshot());
   }
+  if (path === '/api/backup/rebuild' && request.method === 'POST') {
+    if (env.STORAGE_BACKEND !== 'r2' || !env.VAULT) throw new HttpError(400, 'Backup rebuild requires R2 and VaultCoordinator.');
+    const body = z.object({ key: z.string().min(1).max(500) }).parse(await request.json());
+    const result = await new DurableVaultClient(env).rebuildFromBackupSnapshot(body.key);
+    requestSync(env, ctx);
+    return Response.json(result);
+  }
   if (path === '/api/notes' && request.method === 'GET') return Response.json(await openVault(env).list());
   if (path === '/api/note' && request.method === 'GET') return Response.json(await openVault(env).read(url.searchParams.get('path') || ''));
   if (path === '/api/attachments' && request.method === 'GET') {
