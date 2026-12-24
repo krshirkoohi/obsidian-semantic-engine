@@ -17,6 +17,8 @@ export interface Env {
   VAULT_NAME: string;
   EXCLUDED_PREFIXES?: string;
   ENABLE_CHATGPT_WRITES?: string;
+  UPDATE_CHANNEL?: string;
+  DEPLOY_HOOK_URL?: string;
 }
 export interface NoteRow {
   path: string; sha: string; title: string; content: string; properties: string;

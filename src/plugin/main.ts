@@ -1,6 +1,7 @@
 import { Notice, Plugin, PluginSettingTab, Setting, TFile, requestUrl, normalizePath, Modal } from 'obsidian';
 import { APP_VERSION, CONFLICT_FOLDER, digest, endpoint, included, HttpError, type NoteContent, type RemoteNote } from '../shared';
 import { conflictSourcePath, emptyState, syncVault, deliveryReceipt, type Delivery, type LocalVault, type RemoteVault, type SyncState } from './sync';
+import { applyPluginUpdate, checkLatestPluginRelease, type UpdateCheckResult } from './updater';
 
 interface Settings { server: string; enabled: boolean; intervalSeconds: number }
 interface CloudStatus {
@@ -332,6 +333,34 @@ export default class SemanticEnginePlugin extends Plugin {
     return this.api<CloudStatus>('/api/status');
   }
 
+  async checkForPluginUpdate(): Promise<UpdateCheckResult> {
+    return checkLatestPluginRelease(async url => {
+      const res = await requestUrl({ url, method: 'GET', throw: false, headers: { Accept: 'application/vnd.github+json' } });
+      return { status: res.status, text: res.text };
+    });
+  }
+
+  async installPluginUpdate(check: UpdateCheckResult): Promise<string> {
+    if (!check.latest) throw new Error('No release information available.');
+    const pluginDir = this.manifest.dir || `${this.app.vault.configDir}/plugins/${this.manifest.id}`;
+    const adapter = this.app.vault.adapter;
+    const result = await applyPluginUpdate(
+      check.latest,
+      pluginDir,
+      {
+        exists: p => adapter.exists(p),
+        read: p => adapter.read(p),
+        write: (p, d) => adapter.write(p, d),
+        mkdir: p => adapter.mkdir(p),
+      },
+      async url => {
+        const res = await requestUrl({ url, method: 'GET', throw: false });
+        return { status: res.status, text: res.text };
+      }
+    );
+    return `Updated plugin to v${result.version} (previous version backed up). Reload Obsidian to activate.`;
+  }
+
   async resolve(choice: 'local' | 'remote') {
     const file = this.app.workspace.getActiveFile();
     if (!file) { new Notice('Open a conflicting note or its copy in Semantic Engine Conflicts first.'); return; }
@@ -548,6 +577,65 @@ class EngineSettings extends PluginSettingTab {
 
     new Setting(containerEl).setName('Sync now').addButton(b => b.setButtonText('Sync').onClick(() => void this.plugin.sync(true)));
     new Setting(containerEl).setName('Status and conflicts').addButton(b => b.setButtonText('Show status').onClick(() => void this.plugin.showStatus()));
+
+    containerEl.createEl('h3', { text: 'Updates & Guided Setup' });
+    const updateStatusEl = containerEl.createEl('p', {
+      text: `Installed version: v${APP_VERSION} (stable channel). No note data is sent when checking for updates.`,
+      cls: 'semantic-engine-muted',
+    });
+    const changelogEl = containerEl.createEl('pre', { cls: 'semantic-engine-status' });
+    changelogEl.style.display = 'none';
+    let lastCheck: UpdateCheckResult | null = null;
+
+    const updateSetting = new Setting(containerEl)
+      .setName('Check for plugin updates')
+      .setDesc('Verifies SHA-256 checksums, backs up the current version, and rolls back automatically if anything fails.')
+      .addButton(b => b.setButtonText('Check now').onClick(async () => {
+        b.setDisabled(true); b.setButtonText('Checking…');
+        try {
+          lastCheck = await this.plugin.checkForPluginUpdate();
+          if (!lastCheck.latest) {
+            updateStatusEl.setText(`Installed: v${APP_VERSION}. Could not reach GitHub Releases right now.`);
+          } else if (lastCheck.updateAvailable) {
+            updateStatusEl.setText(`Update available: v${lastCheck.latest.version} (installed: v${APP_VERSION}).`);
+            changelogEl.setText(lastCheck.latest.changelog);
+            changelogEl.style.display = 'block';
+          } else {
+            updateStatusEl.setText(`Up to date on v${APP_VERSION} (latest stable: v${lastCheck.latest.version}).`);
+            changelogEl.setText(lastCheck.latest.changelog);
+            changelogEl.style.display = 'block';
+          }
+        } catch (e) {
+          new Notice(e instanceof Error ? e.message : 'Update check failed.', 6000);
+        } finally {
+          b.setDisabled(false); b.setButtonText('Check now');
+        }
+      }))
+      .addButton(b => b.setButtonText('Update plugin').onClick(async () => {
+        b.setDisabled(true); b.setButtonText('Updating…');
+        try {
+          const check = lastCheck ?? await this.plugin.checkForPluginUpdate();
+          if (!check.latest || !check.updateAvailable) {
+            new Notice(`Plugin is already up to date (v${APP_VERSION}).`, 5000);
+            return;
+          }
+          new Notice(await this.plugin.installPluginUpdate(check), 10000);
+        } catch (e) {
+          new Notice(e instanceof Error ? e.message : 'Plugin update failed.', 8000);
+        } finally {
+          b.setDisabled(false); b.setButtonText('Update plugin');
+        }
+      }));
+    void updateSetting;
+
+    if (this.plugin.settings.server) {
+      new Setting(containerEl)
+        .setName('Server wizard, Apple Notes import & Support Mode')
+        .setDesc('Open your private server setup page to pair iPhone by QR, import notes, update the server, or manage Support Mode.')
+        .addButton(b => b.setButtonText('Open /setup').onClick(() => {
+          window.open(`${this.plugin.settings.server}/setup`, '_blank', 'noopener');
+        }));
+    }
 
     containerEl.createEl('p', { text: `Device ID: ${this.plugin.deviceId()}`, cls: 'semantic-engine-muted' });
     containerEl.createEl('p', { text: 'Do not run another bidirectional sync service over these notes at the same time. Attachments, Canvas files, hidden folders and Semantic Engine Conflicts are excluded.' });

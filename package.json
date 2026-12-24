@@ -12,6 +12,7 @@
     "test": "vitest run",
     "check": "npm run typecheck && npm test && npm run build",
     "dev:worker": "wrangler dev",
+    "cf:deploy": "node scripts/cf-deploy.mjs",
     "deploy": "node scripts/deploy.mjs",
     "package": "node scripts/package.mjs",
     "smoke": "node scripts/smoke.mjs",

@@ -1,0 +1,43 @@
+name: Update Semantic Engine (Stable)
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: 'Release channel to sync from upstream'
+        required: true
+        default: 'stable'
+        type: choice
+        options:
+          - stable
+  schedule:
+    # Weekly check on Sundays at 04:00 UTC (only runs if AUTO_UPDATE_STABLE == 'true').
+    - cron: '0 4 * * 0'
+
+permissions:
+  contents: write
+
+jobs:
+  sync-stable-release:
+    if: github.event_name == 'workflow_dispatch' || vars.AUTO_UPDATE_STABLE == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Sync fork to latest stable upstream release
+        env:
+          UPSTREAM_REPO: krshirkoohi/obsidian-semantic-engine
+        run: |
+          LATEST_TAG="$(curl -fsSL "https://api.github.com/repos/${UPSTREAM_REPO}/releases/latest" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(d.tag_name || '');")"
+          if [ -z "$LATEST_TAG" ]; then
+            echo "No upstream stable release found."
+            exit 0
+          fi
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git" || git remote set-url upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch upstream --tags
+          git config user.name "Semantic Engine Updater"
+          git config user.email "updater@users.noreply.github.com"
+          git merge --no-edit "refs/tags/${LATEST_TAG}"
+          git push origin HEAD
+          echo "Updated branch to stable release ${LATEST_TAG}. Cloudflare Workers Builds will run backup, migrations, deploy and health-check rollback automatically."
