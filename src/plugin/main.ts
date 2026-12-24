@@ -1,6 +1,8 @@
 import { Notice, Plugin, PluginSettingTab, Setting, TFile, requestUrl, normalizePath, Modal } from 'obsidian';
-import { APP_VERSION, CONFLICT_FOLDER, digest, endpoint, included, HttpError, type NoteContent, type RemoteNote } from '../shared';
-import { conflictSourcePath, emptyState, syncVault, deliveryReceipt, type Delivery, type LocalVault, type RemoteVault, type SyncState } from './sync';
+import { APP_VERSION, CONFLICT_FOLDER, digest, endpoint, included, includedAttachment, HttpError, type NoteContent, type RemoteAttachment, type RemoteNote } from '../shared';
+import { conflictSourcePath, emptyState, syncVault, deliveryReceipt, type Delivery, type LocalVault, type RemoteVault, type SyncProgress, type SyncState } from './sync';
+import { attachmentConflictPath, emptyAttachmentState, syncAttachments, type AttachmentSyncState, type LocalBinaryVault, type RemoteBinaryVault } from './attachments';
+import { applyPluginUpdate, checkLatestPluginRelease, type UpdateCheckResult } from './updater';
 
 interface Settings { server: string; enabled: boolean; intervalSeconds: number }
 interface CloudStatus {
@@ -14,8 +16,10 @@ const defaults: Settings = { server: '', enabled: false, intervalSeconds: 60 };
 export default class SemanticEnginePlugin extends Plugin {
   settings: Settings = { ...defaults };
   state: SyncState = emptyState();
+  attachmentState: AttachmentSyncState = emptyAttachmentState();
   token = '';
   busy = false;
+  syncProgress: SyncProgress | null = null;
   status = 'Not connected';
   lastSyncAt: string | null = null;
   lastError: string | null = null;
@@ -43,9 +47,15 @@ export default class SemanticEnginePlugin extends Plugin {
       deleted: Array.isArray(raw?.deleted) ? raw.deleted : [],
       conflicts: raw?.conflicts && typeof raw.conflicts === 'object' ? raw.conflicts : {},
     };
+    const rawAtt = this.app.loadLocalStorage(this.stateKey() + ':attachments') as Partial<AttachmentSyncState> | null;
+    this.attachmentState = {
+      files: rawAtt?.files && typeof rawAtt.files === 'object' ? rawAtt.files : {},
+      deleted: Array.isArray(rawAtt?.deleted) ? rawAtt.deleted : [],
+    };
   }
 
   async checkpoint() { this.app.saveLocalStorage(this.stateKey() + ':state', this.state); }
+  async checkpointAttachments() { this.app.saveLocalStorage(this.stateKey() + ':attachments', this.attachmentState); }
 
   private resetInterval() {
     if (this.intervalId) window.clearInterval(this.intervalId);
@@ -66,26 +76,57 @@ export default class SemanticEnginePlugin extends Plugin {
     this.addCommand({ id: 'show-status', name: 'Show sync status', callback: () => void this.showStatus() });
     this.addCommand({ id: 'resolve-local', name: 'Resolve current note conflict: keep this device copy', callback: () => void this.resolve('local') });
     this.addCommand({ id: 'resolve-remote', name: 'Resolve current note conflict: use cloud copy', callback: () => void this.resolve('remote') });
+    this.registerObsidianProtocolHandler('semantic-engine-setup', params => {
+      try {
+        const origin = endpoint((params.server || '').trim());
+        const token = (params.token || '').trim();
+        if (token.length < 32) throw new Error('The pairing link is missing a valid device token.');
+        new PairingModal(this, origin, token).open();
+      } catch (e) {
+        new Notice(e instanceof Error ? e.message : 'Invalid Semantic Engine pairing link.', 7000);
+      }
+    });
     this.registerEvent(this.app.vault.on('create', () => this.schedule()));
     this.registerEvent(this.app.vault.on('modify', () => this.schedule()));
     this.registerEvent(this.app.vault.on('delete', file => {
       if (!this.suppress.has(file.path)) {
         const deleted = Object.keys(this.state.files).filter(p => p === file.path || p.startsWith(file.path + '/'));
-        this.state.deleted = [...new Set([...this.state.deleted, ...deleted])];
-        void this.checkpoint();
+        if (deleted.length) {
+          this.state.deleted = [...new Set([...this.state.deleted, ...deleted])];
+          void this.checkpoint();
+        }
+        const deletedAtt = Object.keys(this.attachmentState.files).filter(p => p === file.path || p.startsWith(file.path + '/'));
+        if (deletedAtt.length) {
+          this.attachmentState.deleted = [...new Set([...this.attachmentState.deleted, ...deletedAtt])];
+          void this.checkpointAttachments();
+        }
       }
       this.schedule();
     }));
     this.registerEvent(this.app.vault.on('rename', (file, old) => {
       if (!this.suppress.has(old)) {
         const deleted = Object.keys(this.state.files).filter(p => p === old || p.startsWith(old + '/'));
-        this.state.deleted = [...new Set([...this.state.deleted, ...deleted])];
-        void this.checkpoint();
+        if (deleted.length) {
+          this.state.deleted = [...new Set([...this.state.deleted, ...deleted])];
+          void this.checkpoint();
+        }
+        const deletedAtt = Object.keys(this.attachmentState.files).filter(p => p === old || p.startsWith(old + '/'));
+        if (deletedAtt.length) {
+          this.attachmentState.deleted = [...new Set([...this.attachmentState.deleted, ...deletedAtt])];
+          void this.checkpointAttachments();
+        }
       }
       this.schedule();
     }));
     this.resetInterval();
     this.registerDomEvent(document, 'visibilitychange', () => { if (document.visibilityState === 'visible') this.schedule(); });
+    this.registerDomEvent(window, 'online', () => this.schedule());
+    this.registerDomEvent(window, 'beforeunload', e => {
+      if (this.busy) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    });
     this.app.workspace.onLayoutReady(() => this.schedule());
   }
 
@@ -141,11 +182,22 @@ export default class SemanticEnginePlugin extends Plugin {
       throw: false,
     });
     if (result.status >= 400) {
-      let error = 'Server request failed. Changes remain on this device.';
-      try { error = result.json.error || error; } catch {}
+      let error = result.status === 401
+        ? 'Device sync token was rejected. Check plugin settings.'
+        : result.status === 429 || result.status >= 500
+          ? 'Cloudflare server is temporarily busy or unreachable. Your notes remain safe on this device.'
+          : 'Server request failed. Changes remain on this device.';
+      try { error = result.json?.error || error; } catch {}
       throw new HttpError(result.status, error);
     }
-    return result.json as T;
+    let parsed: unknown;
+    try { parsed = result.json; } catch {
+      throw new HttpError(502, 'Wi-Fi sign-in page or proxy intercepted the connection. Your notes remain safe on this device.');
+    }
+    if (!parsed || typeof parsed !== 'object') {
+      throw new HttpError(502, 'Unexpected server response. Your notes remain safe on this device.');
+    }
+    return parsed as T;
   }
 
   async testConnection(): Promise<string> {
@@ -162,10 +214,98 @@ export default class SemanticEnginePlugin extends Plugin {
 
   private remote(): RemoteVault {
     return {
-      list: async () => (await this.api<{ notes: RemoteNote[] }>('/api/notes')).notes,
-      read: path => this.api<NoteContent>('/api/note?path=' + encodeURIComponent(path)),
+      list: async () => {
+        const res = await this.api<{ notes?: RemoteNote[] }>('/api/notes');
+        if (!Array.isArray(res.notes)) throw new HttpError(502, 'Unexpected inventory response (check Wi-Fi connection).');
+        return res.notes;
+      },
+      read: async path => {
+        const res = await this.api<NoteContent>('/api/note?path=' + encodeURIComponent(path));
+        if (typeof res.content !== 'string' || typeof res.sha !== 'string') throw new HttpError(502, 'Incomplete note download. Will retry automatically.');
+        return res;
+      },
       write: (path, content, sha) => this.api<RemoteNote>('/api/note', 'PUT', { path, content, expected_sha: sha }),
       remove: async (path, sha) => { await this.api('/api/note', 'DELETE', { path, expected_sha: sha }); },
+    };
+  }
+
+  private remoteBinary(): RemoteBinaryVault {
+    const base = endpoint(this.settings.server);
+    return {
+      list: async () => {
+        const res = await this.api<{ attachments?: RemoteAttachment[] }>('/api/attachments');
+        if (!Array.isArray(res.attachments)) throw new HttpError(502, 'Unexpected attachments response.');
+        return res.attachments;
+      },
+      read: async path => {
+        const res = await requestUrl({
+          url: base + '/api/attachment?path=' + encodeURIComponent(path),
+          method: 'GET',
+          headers: { Authorization: `Bearer ${this.token}` },
+          throw: false,
+        });
+        if (res.status >= 400) throw new HttpError(res.status, 'Could not download attachment.');
+        const sha = res.headers['x-attachment-sha'] || res.headers['X-Attachment-Sha'] || '';
+        return { sha, data: res.arrayBuffer };
+      },
+      write: async (path, data, mime, expectedSha) => {
+        const headers: Record<string, string> = {
+          Authorization: `Bearer ${this.token}`,
+          'Content-Type': mime,
+        };
+        if (expectedSha) headers['X-Expected-Sha'] = expectedSha;
+        const res = await requestUrl({
+          url: base + '/api/attachment?path=' + encodeURIComponent(path),
+          method: 'PUT',
+          headers,
+          body: data,
+          throw: false,
+        });
+        if (res.status >= 400) {
+          let error = 'Could not upload attachment.';
+          try { error = res.json?.error || error; } catch {}
+          throw new HttpError(res.status, error);
+        }
+        return res.json as RemoteAttachment;
+      },
+      remove: async (path, expectedSha) => {
+        await this.api('/api/attachment', 'DELETE', { path, expected_sha: expectedSha });
+      },
+    };
+  }
+
+  private localBinary(): LocalBinaryVault {
+    return {
+      paths: async () => this.app.vault.getFiles().map(f => f.path).filter(p => includedAttachment(p, this.excluded)),
+      readBinary: async path => {
+        const f = this.app.vault.getAbstractFileByPath(path);
+        return f instanceof TFile ? this.app.vault.readBinary(f) : null;
+      },
+      writeBinary: async (path, data) => {
+        this.suppress.add(path);
+        try {
+          const f = this.app.vault.getAbstractFileByPath(path);
+          if (f instanceof TFile) {
+            await this.app.vault.modifyBinary(f, data);
+          } else {
+            await this.folders(path);
+            await this.app.vault.createBinary(normalizePath(path), data);
+          }
+        } finally { this.suppress.delete(path); }
+      },
+      trash: async path => {
+        const f = this.app.vault.getAbstractFileByPath(path);
+        if (!(f instanceof TFile)) return;
+        this.suppress.add(path);
+        try { await this.app.vault.trash(f, false); } finally { this.suppress.delete(path); }
+      },
+      conflictBinary: async (path, data, sha) => {
+        const copy = attachmentConflictPath(path, sha);
+        if (!this.app.vault.getAbstractFileByPath(copy)) {
+          await this.folders(copy);
+          await this.app.vault.createBinary(normalizePath(copy), data);
+        }
+      },
     };
   }
 
@@ -177,7 +317,8 @@ export default class SemanticEnginePlugin extends Plugin {
     const activeIds = new Set<string>();
     let offset: number | null = 0, ackFailures = 0;
     do {
-      const page: { deliveries: Delivery[]; next_offset: number | null } = await this.api('/api/deliveries?offset=' + offset);
+      const page: { deliveries?: Delivery[]; next_offset?: number | null } = await this.api('/api/deliveries?offset=' + offset);
+      if (!Array.isArray(page.deliveries)) throw new HttpError(502, 'Unexpected delivery queue response.');
       for (const item of page.deliveries) {
         activeIds.add(item.id);
         if (sent[item.id] === 'applied') continue;
@@ -189,7 +330,7 @@ export default class SemanticEnginePlugin extends Plugin {
           this.app.saveLocalStorage(cacheKey, sent);
         } catch { ackFailures++; }
       }
-      offset = page.next_offset;
+      offset = page.next_offset ?? null;
     } while (offset !== null);
     // Prune superseded operation IDs so mobile localStorage stays bounded.
     let pruned = false;
@@ -256,28 +397,68 @@ export default class SemanticEnginePlugin extends Plugin {
       return;
     }
     this.busy = true;
-    this.setStatus('Syncing');
+    this.syncProgress = null;
+    this.setStatus('Syncing (keep Obsidian open)');
+    let progressNotice: Notice | null = null;
+    let lastNoticeAt = 0;
     try {
-      const config = await this.api<{ excluded_prefixes: string[]; delivery_receipts?: boolean }>('/api/config');
+      const config = await this.api<{ excluded_prefixes?: string[]; delivery_receipts?: boolean; attachments?: boolean }>('/api/config');
+      if (!Array.isArray(config.excluded_prefixes)) throw new HttpError(502, 'Unexpected configuration response (check Wi-Fi sign-in). Your notes remain safe on this device.');
       this.excluded = config.excluded_prefixes;
-      const result = await syncVault(this.local(), this.remote(), this.state, () => this.checkpoint(), this.excluded);
-      if (result.pushed || result.deleted) await this.api('/api/sync', 'POST', {});
+      const result = await syncVault(
+        this.local(),
+        this.remote(),
+        this.state,
+        () => this.checkpoint(),
+        this.excluded,
+        progress => {
+          this.syncProgress = progress;
+          const moved = progress.pushed + progress.pulled + progress.deleted;
+          const now = Date.now();
+          if (now - lastNoticeAt < 400 && moved > 1) return;
+          lastNoticeAt = now;
+          this.setStatus(`Syncing ${progress.done}/${progress.total} (do not quit)`);
+          if (moved >= 3) {
+            const msg = `Semantic Engine: Syncing (${progress.pushed} up, ${progress.pulled} down, ${progress.done}/${progress.total})… Please do not quit Obsidian until sync finishes.`;
+            if (!progressNotice) progressNotice = new Notice(msg, 0);
+            else progressNotice.setMessage?.(msg);
+          }
+        }
+      );
+      let attPushed = 0, attPulled = 0, attDeleted = 0;
+      if (config.attachments) {
+        const attRes = await syncAttachments(this.localBinary(), this.remoteBinary(), this.attachmentState, () => this.checkpointAttachments(), this.excluded);
+        attPushed = attRes.pushed; attPulled = attRes.pulled; attDeleted = attRes.deleted;
+      }
+      if (result.pushed || result.deleted || attPushed || attDeleted) await this.api('/api/sync', 'POST', {});
       let receiptPending = false;
       if (config.delivery_receipts) {
         try { receiptPending = (await this.acknowledgeDeliveries()) > 0; } catch { receiptPending = true; }
       }
       this.lastSyncAt = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-      this.lastError = null;
-      this.setStatus(result.conflicts.length ? `${result.conflicts.length} notes need attention` : receiptPending ? 'Synced (receipts pending)' : 'Synced');
+      this.lastError = result.transient.length ? `${result.transient.length} note(s) waiting for stable connection.` : null;
+      this.setStatus(
+        result.conflicts.length
+          ? `${result.conflicts.length} notes need attention`
+          : result.transient.length
+            ? 'Waiting for connection (saved locally)'
+            : receiptPending
+              ? 'Synced (receipts pending)'
+              : 'Synced'
+      );
       if (notify || result.conflicts.length) {
-        new Notice(`Semantic Engine: ${result.pushed} uploaded, ${result.pulled} downloaded, ${result.deleted} deleted. ${result.conflicts.length} notes need attention.`);
+        const retryNote = result.transient.length ? ` ${result.transient.length} queued for retry.` : '';
+        const attNote = attPushed || attPulled || attDeleted ? ` Attachments: ${attPushed} up, ${attPulled} down.` : '';
+        new Notice(`Semantic Engine: ${result.pushed} uploaded, ${result.pulled} downloaded, ${result.deleted} deleted.${attNote} ${result.conflicts.length} notes need attention.${retryNote}`);
       }
     } catch (e) {
       this.lastError = e instanceof Error ? e.message : 'Sync failed.';
       this.setStatus('Offline or needs attention');
       if (notify) new Notice(this.lastError);
     } finally {
+      (progressNotice as Notice | null)?.hide?.();
       this.busy = false;
+      this.syncProgress = null;
       if (this.rerun) { this.rerun = false; this.schedule(); }
     }
   }
@@ -289,6 +470,34 @@ export default class SemanticEnginePlugin extends Plugin {
 
   async fetchCloudStatus(): Promise<CloudStatus> {
     return this.api<CloudStatus>('/api/status');
+  }
+
+  async checkForPluginUpdate(): Promise<UpdateCheckResult> {
+    return checkLatestPluginRelease(async url => {
+      const res = await requestUrl({ url, method: 'GET', throw: false, headers: { Accept: 'application/vnd.github+json' } });
+      return { status: res.status, text: res.text };
+    });
+  }
+
+  async installPluginUpdate(check: UpdateCheckResult): Promise<string> {
+    if (!check.latest) throw new Error('No release information available.');
+    const pluginDir = this.manifest.dir || `${this.app.vault.configDir}/plugins/${this.manifest.id}`;
+    const adapter = this.app.vault.adapter;
+    const result = await applyPluginUpdate(
+      check.latest,
+      pluginDir,
+      {
+        exists: p => adapter.exists(p),
+        read: p => adapter.read(p),
+        write: (p, d) => adapter.write(p, d),
+        mkdir: p => adapter.mkdir(p),
+      },
+      async url => {
+        const res = await requestUrl({ url, method: 'GET', throw: false });
+        return { status: res.status, text: res.text };
+      }
+    );
+    return `Updated plugin to v${result.version} (previous version backed up). Reload Obsidian to activate.`;
   }
 
   async resolve(choice: 'local' | 'remote') {
@@ -387,6 +596,15 @@ class StatusModal extends Modal {
 
     const summary = contentEl.createDiv({ cls: 'semantic-engine-card' });
     summary.createEl('p', { text: `Status: ${this.plugin.status}`, cls: 'semantic-engine-strong' });
+    if (this.plugin.busy) {
+      const p = this.plugin.syncProgress;
+      summary.createEl('p', {
+        text: p
+          ? `Sync in progress (${p.done}/${p.total} checked, ${p.pushed} uploaded, ${p.pulled} downloaded). Keep Obsidian open until finished.`
+          : 'Sync in progress. Keep Obsidian open until finished.',
+        cls: 'semantic-engine-error',
+      });
+    }
     if (this.plugin.lastSyncAt) summary.createEl('p', { text: `Last sync: ${this.plugin.lastSyncAt}`, cls: 'semantic-engine-muted' });
     if (this.plugin.lastError) summary.createEl('p', { text: `Last error: ${this.plugin.lastError}`, cls: 'semantic-engine-error' });
     summary.createEl('p', { text: `Plugin v${APP_VERSION} · Device ${this.plugin.deviceId().slice(0, 8)}`, cls: 'semantic-engine-muted' });
@@ -508,7 +726,100 @@ class EngineSettings extends PluginSettingTab {
     new Setting(containerEl).setName('Sync now').addButton(b => b.setButtonText('Sync').onClick(() => void this.plugin.sync(true)));
     new Setting(containerEl).setName('Status and conflicts').addButton(b => b.setButtonText('Show status').onClick(() => void this.plugin.showStatus()));
 
+    containerEl.createEl('h3', { text: 'Updates & Guided Setup' });
+    const updateStatusEl = containerEl.createEl('p', {
+      text: `Installed version: v${APP_VERSION} (stable channel). No note data is sent when checking for updates.`,
+      cls: 'semantic-engine-muted',
+    });
+    const changelogEl = containerEl.createEl('pre', { cls: 'semantic-engine-status' });
+    changelogEl.style.display = 'none';
+    let lastCheck: UpdateCheckResult | null = null;
+
+    const updateSetting = new Setting(containerEl)
+      .setName('Check for plugin updates')
+      .setDesc('Verifies SHA-256 checksums, backs up the current version, and rolls back automatically if anything fails.')
+      .addButton(b => b.setButtonText('Check now').onClick(async () => {
+        b.setDisabled(true); b.setButtonText('Checking…');
+        try {
+          lastCheck = await this.plugin.checkForPluginUpdate();
+          if (!lastCheck.latest) {
+            updateStatusEl.setText(`Installed: v${APP_VERSION}. Could not reach GitHub Releases right now.`);
+          } else if (lastCheck.updateAvailable) {
+            updateStatusEl.setText(`Update available: v${lastCheck.latest.version} (installed: v${APP_VERSION}).`);
+            changelogEl.setText(lastCheck.latest.changelog);
+            changelogEl.style.display = 'block';
+          } else {
+            updateStatusEl.setText(`Up to date on v${APP_VERSION} (latest stable: v${lastCheck.latest.version}).`);
+            changelogEl.setText(lastCheck.latest.changelog);
+            changelogEl.style.display = 'block';
+          }
+        } catch (e) {
+          new Notice(e instanceof Error ? e.message : 'Update check failed.', 6000);
+        } finally {
+          b.setDisabled(false); b.setButtonText('Check now');
+        }
+      }))
+      .addButton(b => b.setButtonText('Update plugin').onClick(async () => {
+        b.setDisabled(true); b.setButtonText('Updating…');
+        try {
+          const check = lastCheck ?? await this.plugin.checkForPluginUpdate();
+          if (!check.latest || !check.updateAvailable) {
+            new Notice(`Plugin is already up to date (v${APP_VERSION}).`, 5000);
+            return;
+          }
+          new Notice(await this.plugin.installPluginUpdate(check), 10000);
+        } catch (e) {
+          new Notice(e instanceof Error ? e.message : 'Plugin update failed.', 8000);
+        } finally {
+          b.setDisabled(false); b.setButtonText('Update plugin');
+        }
+      }));
+    void updateSetting;
+
+    if (this.plugin.settings.server) {
+      new Setting(containerEl)
+        .setName('Server wizard, Apple Notes import & Support Mode')
+        .setDesc('Open your private server setup page to pair iPhone by QR, import notes, update the server, or manage Support Mode.')
+        .addButton(b => b.setButtonText('Open /setup').onClick(() => {
+          window.open(`${this.plugin.settings.server}/setup`, '_blank', 'noopener');
+        }));
+    }
+
     containerEl.createEl('p', { text: `Device ID: ${this.plugin.deviceId()}`, cls: 'semantic-engine-muted' });
     containerEl.createEl('p', { text: 'Do not run another bidirectional sync service over these notes at the same time. Attachments, Canvas files, hidden folders and Semantic Engine Conflicts are excluded.' });
+  }
+}
+
+class PairingModal extends Modal {
+  constructor(private plugin: SemanticEnginePlugin, private serverOrigin: string, private deviceToken: string) {
+    super(plugin.app);
+  }
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.empty();
+    this.titleEl.setText('Connect Semantic Engine');
+    const card = contentEl.createDiv({ cls: 'semantic-engine-card' });
+    card.createEl('p', { text: `Server: ${this.serverOrigin}`, cls: 'semantic-engine-strong' });
+    card.createEl('p', { text: `Vault: ${this.app.vault.getName()}`, cls: 'semantic-engine-muted' });
+    contentEl.createEl('p', { text: 'Only continue if you started this pairing from your own setup wizard. Markdown notes in this vault (outside excluded folders) will sync with this private Cloudflare server.' });
+    const actions = contentEl.createDiv({ cls: 'semantic-engine-actions' });
+    const connectBtn = actions.createEl('button', { text: 'Connect and start sync', cls: 'mod-cta' });
+    connectBtn.addEventListener('click', async () => {
+      connectBtn.disabled = true;
+      try {
+        await this.plugin.setServer(this.serverOrigin);
+        this.plugin.saveToken(this.deviceToken);
+        this.plugin.settings.enabled = true;
+        await this.plugin.saveSettings();
+        this.close();
+        new Notice('Connected to Semantic Engine. Starting first sync…');
+        void this.plugin.sync(true);
+      } catch (e) {
+        connectBtn.disabled = false;
+        new Notice(e instanceof Error ? e.message : 'Could not apply pairing settings.');
+      }
+    });
+    const cancelBtn = actions.createEl('button', { text: 'Cancel' });
+    cancelBtn.addEventListener('click', () => this.close());
   }
 }

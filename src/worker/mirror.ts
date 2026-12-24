@@ -1,7 +1,8 @@
 import { openVault } from './vault';
+import { R2Vault } from './r2';
 import { parseNote, resolveLink } from './markdown';
 import type { Env } from './types';
-import { MAX_NOTE_BYTES } from '../shared';
+import { digest, MAX_NOTE_BYTES, type RemoteAttachment } from '../shared';
 const MODEL = '@cf/baai/bge-small-en-v1.5';
 export async function embed(env: Env, texts: string[]): Promise<number[][]> {
   const result = await env.AI.run(MODEL, { text: texts }) as { data: number[][] };
@@ -44,6 +45,33 @@ async function indexNote(env: Env, path: string, sha: string, commit: string, co
   ];
   await env.DB.batch(queries);
 }
+function formatBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${bytes} B`;
+}
+async function indexAttachment(env: Env, att: RemoteAttachment, commit: string) {
+  const filename = att.path.split('/').pop() || att.path;
+  const title = filename.replace(/\.[^.]+$/, '') || filename;
+  const folder = att.path.includes('/') ? att.path.slice(0, att.path.lastIndexOf('/')) : '';
+  const summary = `${title} (${att.type} attachment${folder ? ` in ${folder}` : ''}, ${formatBytes(att.size)}). Stored in vault; binary contents are not indexed.`;
+  const chunkId = await digest(`${att.path}\x00${att.sha}\x000`);
+  const tags = [att.type.toLowerCase(), 'attachment'];
+  const props = { attachment: true, file_type: att.type, mime: att.mime, size_bytes: att.size };
+  const vectors = await embed(env, [`${title.slice(0, 80)}\n${att.type} attachment\n${summary}`]);
+  await env.VECTORIZE.upsert([{ id: chunkId, values: vectors[0] }]);
+  await env.DB.batch([
+    env.DB.prepare('INSERT OR IGNORE INTO vector_gc(id) SELECT id FROM chunks WHERE path=?').bind(att.path),
+    env.DB.prepare('DELETE FROM chunks WHERE path=?').bind(att.path),
+    env.DB.prepare(`INSERT OR REPLACE INTO notes(path,sha,source_commit,title,content,properties,tags,aliases,date,date_source,indexed_at,active) VALUES(?,?,?,?,?,?,?,?,?,?,?,1)`).bind(
+      att.path, att.sha, commit, title, summary, JSON.stringify(props), JSON.stringify(tags), '[]', null, null, new Date().toISOString()
+    ),
+    env.DB.prepare('INSERT INTO chunks(id,path,heading,content,line_start,line_end) VALUES(?,?,?,?,?,?)').bind(chunkId, att.path, `${att.type} attachment`, summary, 1, 1),
+    env.DB.prepare('DELETE FROM raw_links WHERE source=?').bind(att.path),
+    env.DB.prepare('DELETE FROM index_errors WHERE path=?').bind(att.path),
+    env.DB.prepare('DELETE FROM vector_gc WHERE id=?').bind(chunkId),
+  ]);
+}
 async function collectGarbage(env: Env) {
   const ids = await env.DB.prepare('SELECT id FROM vector_gc LIMIT 1000').all<{id: string}>();
   if (!ids.results.length) return;
@@ -65,36 +93,46 @@ async function rebuildLinks(env: Env) {
 export async function syncMirror(env: Env) {
   const started = Date.now();
   const vault = openVault(env), snapshot = await vault.list();
+  const attList = vault instanceof R2Vault ? (await vault.listAttachments()).attachments : [];
+  const attMap = new Map(attList.map(a => [a.path, a]));
+  const allItems = [
+    ...snapshot.notes.map(n => ({ path: n.path, sha: n.sha, size: n.size || 0, attachment: false as const })),
+    ...attList.map(a => ({ path: a.path, sha: a.sha, size: a.size, attachment: true as const })),
+  ];
   const old = await env.DB.prepare('SELECT path,sha,active FROM notes').all<{path: string; sha: string; active: number}>();
   const oldMap = new Map(old.results.map(n => [n.path, n]));
-  const current = new Set(snapshot.notes.map(n => n.path));
+  const current = new Set(allItems.map(n => n.path));
   let retired = 0;
   for (const note of old.results) if (!current.has(note.path)) { await retire(env, note.path, true); retired++; }
-  const pending = snapshot.notes.filter(n => oldMap.get(n.path)?.sha !== n.sha || !oldMap.get(n.path)?.active);
-  // Hide superseded content as soon as its GitHub revision is known.
+  const pending = allItems.filter(n => oldMap.get(n.path)?.sha !== n.sha || !oldMap.get(n.path)?.active);
+  // Hide superseded content as soon as its revision is known.
   for (const note of pending) if (oldMap.get(note.path)?.active) await env.DB.prepare('UPDATE notes SET active=0 WHERE path=?').bind(note.path).run();
   const errors = await env.DB.prepare('SELECT path,attempted_at FROM index_errors').all<{path: string; attempted_at: string}>();
   const errorMap = new Map(errors.results.map(e => [e.path, e.attempted_at]));
   for (const error of errors.results) if (!current.has(error.path)) await env.DB.prepare('DELETE FROM index_errors WHERE path=?').bind(error.path).run();
   pending.sort((a,b) => (errorMap.get(a.path) || '').localeCompare(errorMap.get(b.path) || ''));
   let processed = 0, failed = 0;
-  for (const note of pending.slice(0, 8)) {
+  for (const item of pending.slice(0, 8)) {
     if (Date.now() - started > 20000) break;
     try {
-      if((note.size || 0)>MAX_NOTE_BYTES)throw new Error('Note is too large.');
-      const content = await vault.blob(note.sha);
-      await indexNote(env, note.path, note.sha, snapshot.commit, content);
+      if (item.attachment) {
+        await indexAttachment(env, attMap.get(item.path)!, snapshot.commit);
+      } else {
+        if ((item.size || 0) > MAX_NOTE_BYTES) throw new Error('Note is too large.');
+        const content = await vault.blob(item.sha);
+        await indexNote(env, item.path, item.sha, snapshot.commit, content);
+      }
       processed++;
     } catch {
       failed++;
-      await env.DB.prepare('INSERT OR REPLACE INTO index_errors(path,sha,error,attempted_at) VALUES(?,?,?,?)').bind(note.path, note.sha, 'Could not index this revision. Check note size/YAML and Cloudflare AI/Vectorize bindings.', new Date().toISOString()).run();
+      await env.DB.prepare('INSERT OR REPLACE INTO index_errors(path,sha,error,attempted_at) VALUES(?,?,?,?)').bind(item.path, item.sha, 'Could not index this revision. Check note size/YAML and Cloudflare AI/Vectorize bindings.', new Date().toISOString()).run();
     }
   }
   if (processed > 0 || retired > 0) await rebuildLinks(env);
   let gcPending = false;
   try { await collectGarbage(env); } catch { gcPending = true; }
   const remaining = pending.length - processed;
-  const report = { source_commit: snapshot.commit, source_notes: snapshot.notes.length, indexed_notes: snapshot.notes.length - remaining, remaining, failed_this_batch: failed, processed, last_attempt: new Date().toISOString(), gc_pending: gcPending, complete: remaining === 0 };
+  const report = { source_commit: snapshot.commit, source_notes: allItems.length, indexed_notes: allItems.length - remaining, remaining, failed_this_batch: failed, processed, last_attempt: new Date().toISOString(), gc_pending: gcPending, complete: remaining === 0 };
   await state(env, 'sync', report);
   if (!remaining) await state(env, 'last_complete', { commit: snapshot.commit, at: new Date().toISOString() });
   await env.DB.prepare("DELETE FROM state WHERE key='last_error'").run();

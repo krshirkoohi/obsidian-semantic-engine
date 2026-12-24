@@ -1,9 +1,10 @@
-import { HttpError, included, notePath, validateMarkdown, digest, type RemoteNote } from '../shared';
+import { attachmentMeta, attachmentPath, digest, digestBytes, HttpError, included, includedAttachment, MAX_ATTACHMENT_BYTES, notePath, validateMarkdown, type RemoteAttachment, type RemoteNote } from '../shared';
 import type { Env } from './types';
 
 type Head = { sha: string; size: number; deleted: boolean };
+type AttachmentHead = { sha: string; size: number; mime: string; deleted: boolean; at: string };
 type Operation = { id: string; path: string; sha: string; commit: string; deleted: boolean; fingerprint: string; at: string };
-type Manifest = { commit: string; heads: Record<string, Head>; operations?: Record<string, Operation> };
+type Manifest = { commit: string; heads: Record<string, Head>; attachments?: Record<string, AttachmentHead>; operations?: Record<string, Operation> };
 export type Delivery = { id: string; path: string; sha: string; deleted: boolean };
 export type OperationInput = { id: string; path: string; kind: 'write' | 'append' | 'delete' | 'restore'; expected: string | null; content?: string; revision?: string };
 const validId = (id: string) => /^[a-zA-Z0-9_-]{16,100}$/.test(id);
@@ -75,42 +76,57 @@ export class R2Vault {
     this.allowed(path);
     if (content !== null) validateMarkdown(content);
     if (expected !== null && !validSha(expected)) throw new HttpError(400, 'A valid expected revision is required.');
-    const {manifest, etag} = await this.snapshot(), head = manifest.heads[path];
-    if (tracking) {
-      const found = await this.findOperation(manifest, tracking.id);
-      if (found) {
-        if (found.op.fingerprint !== tracking.fingerprint) throw new HttpError(409, 'Operation ID was already used for different parameters.');
-        return {...resultOf(found.op), replayed:true};
-      }
-      if (manifest.operations && Object.keys(manifest.operations).length >= this.inlineOpLimit) {
-        // Archive oldest superseded operations to immutable objects before committing the new manifest.
-        // Because these operations are already committed, an aborted manifest commit leaves them valid.
-        const superseded = Object.values(manifest.operations)
-          .filter(op => manifest.heads[op.path]?.sha !== op.sha)
-          .sort((a, b) => a.at.localeCompare(b.at))
-          .slice(0, ARCHIVE_BATCH);
-        for (const old of superseded) {
-          await this.bucket.put('vault/operations/' + old.id + '.json', JSON.stringify(old), { onlyIf: new Headers({ 'If-None-Match': '*' }) });
-          delete manifest.operations[old.id];
+    const at = new Date().toISOString();
+    let writtenSha: string | null = null;
+    // Retry manifest CAS collisions caused by concurrent edits to OTHER notes,
+    // while strictly rejecting same-note revision mismatches on re-read.
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const {manifest, etag} = await this.snapshot(), head = manifest.heads[path];
+      if (tracking) {
+        const found = await this.findOperation(manifest, tracking.id);
+        if (found) {
+          if (found.op.fingerprint !== tracking.fingerprint) throw new HttpError(409, 'Operation ID was already used for different parameters.');
+          return {...resultOf(found.op), replayed:true};
         }
-        if (Object.keys(manifest.operations).length >= 10000) throw new HttpError(503, 'Operation log is full. Back up and migrate the log before accepting new AI writes.');
+        if (manifest.operations && Object.keys(manifest.operations).length >= this.inlineOpLimit) {
+          // Archive oldest superseded operations to immutable objects before committing the new manifest.
+          // Because these operations are already committed, an aborted manifest commit leaves them valid.
+          const superseded = Object.values(manifest.operations)
+            .filter(op => manifest.heads[op.path]?.sha !== op.sha)
+            .sort((a, b) => a.at.localeCompare(b.at))
+            .slice(0, ARCHIVE_BATCH);
+          for (const old of superseded) {
+            await this.bucket.put('vault/operations/' + old.id + '.json', JSON.stringify(old), { onlyIf: new Headers({ 'If-None-Match': '*' }) });
+            delete manifest.operations[old.id];
+          }
+          if (Object.keys(manifest.operations).length >= 10000) throw new HttpError(503, 'Operation log is full. Back up and migrate the log before accepting new AI writes.');
+        }
       }
+      if ((head && !head.deleted ? head.sha : null) !== expected || (content === null && expected === null)) {
+        throw new HttpError(409, 'The note changed on another device. Read the latest revision with get_note before editing.');
+      }
+      if (content !== null && Object.entries(manifest.heads).some(([p,h]) => !h.deleted && p !== path && p.toLowerCase() === path.toLowerCase())) {
+        throw new HttpError(409, 'A note with this filename already exists (ignoring case).');
+      }
+      if (content !== null && (!head || head.deleted) && Object.values(manifest.heads).filter(h=>!h.deleted).length >= 5000) {
+        throw new HttpError(413, 'This release supports at most 5,000 active Markdown notes.');
+      }
+      const revision: Revision = {path, content, previous: head?.sha ?? null, at};
+      const encoded = JSON.stringify(revision), sha = await digest(encoded);
+      if (writtenSha !== sha) {
+        await this.bucket.put('vault/revisions/' + sha + '.json', encoded);
+        writtenSha = sha;
+      }
+      manifest.heads[path] = {sha, size: content === null ? 0 : new TextEncoder().encode(content).length, deleted: content === null};
+      manifest.commit = await digest(JSON.stringify(manifest.heads));
+      if (tracking) {
+        manifest.operations ??= {};
+        manifest.operations[tracking.id] = {id:tracking.id,path,sha,commit:manifest.commit,deleted:content===null,fingerprint:tracking.fingerprint,at:revision.at};
+      }
+      const result = await this.bucket.put(MANIFEST, JSON.stringify(manifest), {onlyIf: new Headers(etag ? {'If-Match': etag} : {'If-None-Match': '*'})});
+      if (result) return tracking ? resultOf(manifest.operations![tracking.id]) : {path, sha, commit: manifest.commit};
     }
-    if ((head && !head.deleted ? head.sha : null) !== expected || (content === null && expected === null)) throw new HttpError(409, 'The note changed on another device. Refresh before editing.');
-    if (content !== null && Object.entries(manifest.heads).some(([p,h]) => !h.deleted && p !== path && p.toLowerCase() === path.toLowerCase())) throw new HttpError(409, 'A note with this filename already exists (ignoring case).');
-    if (content !== null && (!head || head.deleted) && Object.values(manifest.heads).filter(h=>!h.deleted).length >= 5000) throw new HttpError(413, 'This release supports at most 5,000 active Markdown notes.');
-    const revision: Revision = {path, content, previous: head?.sha ?? null, at: new Date().toISOString()};
-    const encoded = JSON.stringify(revision), sha = await digest(encoded);
-    await this.bucket.put('vault/revisions/' + sha + '.json', encoded);
-    manifest.heads[path] = {sha, size: content === null ? 0 : new TextEncoder().encode(content).length, deleted: content === null};
-    manifest.commit = await digest(JSON.stringify(manifest.heads));
-    if (tracking) {
-      manifest.operations ??= {};
-      manifest.operations[tracking.id] = {id:tracking.id,path,sha,commit:manifest.commit,deleted:content===null,fingerprint:tracking.fingerprint,at:revision.at};
-    }
-    const result = await this.bucket.put(MANIFEST, JSON.stringify(manifest), {onlyIf: new Headers(etag ? {'If-Match': etag} : {'If-None-Match': '*'})});
-    if (!result) throw new HttpError(409, 'Another vault edit was committed. Refresh and retry.');
-    return tracking ? resultOf(manifest.operations![tracking.id]) : {path, sha, commit: manifest.commit};
+    throw new HttpError(409, 'Another vault edit was committed concurrently. Refresh and retry.');
   }
   write(path: string, content: string, expectedSha: string | null) { return this.change(path, content, expectedSha); }
   async remove(path: string, expectedSha: string) {
@@ -133,7 +149,7 @@ export class R2Vault {
     if (input.kind === 'append') {
       const head = manifest.heads[input.path];
       if (!head || head.deleted) throw new HttpError(404,'Note not found.');
-      if (head.sha !== input.expected) throw new HttpError(409,'The note changed. Refresh before appending.');
+      if (head.sha !== input.expected) throw new HttpError(409,'The note changed on another device or in an earlier step. Read the latest revision with get_note before appending with a fresh operation_id.');
       content = (await this.blob(head.sha)) + content;
     }
     if (input.kind === 'restore') {
@@ -215,5 +231,98 @@ export class R2Vault {
       sha = revision.previous;
     }
     throw new HttpError(404, 'Revision is not among the 100 most recent committed versions of this note.');
+  }
+
+  allowedAttachment(path: string) {
+    attachmentPath(path);
+    if (!includedAttachment(path, this.excluded)) throw new HttpError(403, 'This attachment path is excluded from the vault.');
+    return path;
+  }
+
+  async listAttachments(): Promise<{ commit: string; attachments: RemoteAttachment[]; total_bytes: number }> {
+    const { manifest } = await this.snapshot();
+    const attachments: RemoteAttachment[] = [];
+    let total_bytes = 0;
+    for (const [path, head] of Object.entries(manifest.attachments || {})) {
+      if (head.deleted || !includedAttachment(path, this.excluded)) continue;
+      const meta = attachmentMeta(path);
+      if (!meta) continue;
+      attachments.push({ path, sha: head.sha, size: head.size, type: meta.type, mime: head.mime || meta.mime });
+      total_bytes += head.size;
+    }
+    return { commit: manifest.commit, attachments, total_bytes };
+  }
+
+  async readAttachment(path: string): Promise<{ path: string; sha: string; size: number; mime: string; bytes: ArrayBuffer }> {
+    this.allowedAttachment(path);
+    const { manifest } = await this.snapshot();
+    const head = manifest.attachments?.[path];
+    if (!head || head.deleted) throw new HttpError(404, 'Attachment not found.');
+    const obj = await this.bucket.get('vault/attachments/' + head.sha);
+    if (!obj) throw new HttpError(503, 'Missing R2 attachment blob. Restore from backup.');
+    const bytes = await obj.arrayBuffer();
+    if ((await digestBytes(bytes)) !== head.sha) throw new HttpError(503, 'R2 attachment failed integrity check.');
+    return { path, sha: head.sha, size: bytes.byteLength, mime: head.mime, bytes };
+  }
+
+  async writeAttachment(path: string, bytes: Uint8Array, mime: string | null, expectedSha: string | null): Promise<RemoteAttachment & { commit: string }> {
+    this.allowedAttachment(path);
+    if (bytes.byteLength > MAX_ATTACHMENT_BYTES) {
+      throw new HttpError(413, 'Attachments must be at most 10 MiB. Keep large videos or archives outside the vault.');
+    }
+    if (expectedSha !== null && !validSha(expectedSha)) throw new HttpError(400, 'A valid expected attachment revision is required.');
+    const meta = attachmentMeta(path)!;
+    const contentType = mime?.split(';')[0].trim() || meta.mime;
+    const sha = await digestBytes(bytes);
+    const at = new Date().toISOString();
+    let blobPut = false;
+
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const { manifest, etag } = await this.snapshot();
+      const head = manifest.attachments?.[path];
+      if ((head && !head.deleted ? head.sha : null) !== expectedSha) {
+        throw new HttpError(409, 'The attachment changed on another device. Refresh before updating.');
+      }
+      if (Object.entries(manifest.attachments || {}).some(([p, h]) => !h.deleted && p !== path && p.toLowerCase() === path.toLowerCase())) {
+        throw new HttpError(409, 'An attachment with this filename already exists (ignoring case).');
+      }
+      if (!blobPut) {
+        await this.bucket.put('vault/attachments/' + sha, bytes, {
+          onlyIf: new Headers({ 'If-None-Match': '*' }),
+          httpMetadata: { contentType },
+        });
+        blobPut = true;
+      }
+      manifest.attachments ??= {};
+      manifest.attachments[path] = { sha, size: bytes.byteLength, mime: contentType, deleted: false, at };
+      manifest.commit = await digest(JSON.stringify({ heads: manifest.heads, attachments: manifest.attachments }));
+      const result = await this.bucket.put(MANIFEST, JSON.stringify(manifest), {
+        onlyIf: new Headers(etag ? { 'If-Match': etag } : { 'If-None-Match': '*' }),
+      });
+      if (result) {
+        return { path, sha, size: bytes.byteLength, type: meta.type, mime: contentType, commit: manifest.commit };
+      }
+    }
+    throw new HttpError(409, 'Another vault edit was committed concurrently. Refresh and retry.');
+  }
+
+  async removeAttachment(path: string, expectedSha: string): Promise<{ path: string; deleted: true; commit: string }> {
+    this.allowedAttachment(path);
+    if (!validSha(expectedSha)) throw new HttpError(400, 'A valid expected attachment revision is required.');
+    const at = new Date().toISOString();
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const { manifest, etag } = await this.snapshot();
+      const head = manifest.attachments?.[path];
+      if (!head || head.deleted || head.sha !== expectedSha) {
+        throw new HttpError(409, 'The attachment changed on another device. Refresh before deleting.');
+      }
+      manifest.attachments![path] = { ...head, deleted: true, at };
+      manifest.commit = await digest(JSON.stringify({ heads: manifest.heads, attachments: manifest.attachments }));
+      const result = await this.bucket.put(MANIFEST, JSON.stringify(manifest), {
+        onlyIf: new Headers(etag ? { 'If-Match': etag } : { 'If-None-Match': '*' }),
+      });
+      if (result) return { path, deleted: true, commit: manifest.commit };
+    }
+    throw new HttpError(409, 'Another vault edit was committed concurrently. Refresh and retry.');
   }
 }

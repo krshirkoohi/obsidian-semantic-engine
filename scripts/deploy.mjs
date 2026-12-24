@@ -43,6 +43,11 @@ export async function deploy() {
     const r=spawnSync(process.execPath,[cli,'deploy','--config',r2Mode?'wrangler.r2.jsonc':'wrangler.jsonc','--dry-run','--outdir','dist/wrangler'],{stdio:'inherit',env:{...process.env,WRANGLER_SEND_METRICS:'false'}});
     if(r.status!==0)throw new Error('Deployment dry run failed.');return;
   }
+  if(process.env.WORKERS_CI==='1') {
+    const { runCfDeployCli } = await import('./cf-deploy.mjs');
+    await runCfDeployCli();
+    return;
+  }
   let config=await readJSON(configFile);
   if(!config){
     const repository=r2Mode?'':process.env.OSE_REPOSITORY||await question('Private GitHub notes repository (owner/name)');

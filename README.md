@@ -10,8 +10,12 @@ The R2 deployment, tracked MCP writes, revision recovery and native OAuth connec
 
 ## Start here
 
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/krshirkoohi/obsidian-semantic-engine)
+
+- **Non-developer 10-minute setup (zero terminal):** Click **Deploy to Cloudflare** above, then open `/setup` on your deployed URL to seal your private password, pair Mac/iPhone by QR, import Markdown or Apple Notes, and connect ChatGPT. See [10-minute onboarding & updates](docs/ONBOARDING.md) and [Everyday Use Guide](docs/DAILY-USE.md).
+- **Local desktop wizard / Setup MCP:** [Guided Setup Wizard & Setup MCP](docs/GUIDED-SETUP.md) (`npm run setup`, double-click `Install Semantic Engine.command`, or `npm run setup:mcp`).
 - **Anyone receiving a configured server:** [Install in Obsidian](docs/INSTALL.md), then [Connect ChatGPT](docs/CHATGPT.md).
-- **Deploy your own server:** [Cloudflare R2 setup](docs/R2.md) or [private GitHub setup](docs/DEPLOY.md).
+- **Manual / CLI server setup:** [Cloudflare R2 setup](docs/R2.md) or [private GitHub setup](docs/DEPLOY.md).
 - **Download:** [GitHub releases](https://github.com/krshirkoohi/obsidian-semantic-engine/releases), including the three Obsidian plugin files, an installation ZIP and checksums. For an unreleased version, build the ZIP locally.
 - **Develop:** `npm ci && npm run check && npm run deploy -- --dry-run` using Node.js 24.
 
