@@ -133,7 +133,7 @@ export default {
         const provider = new OAuthProvider<Env>({
           apiRoute: '/mcp', apiHandler: { fetch: (req, bindings, context) => handleMcp(req, bindings, context, (context as any).auth?.scope || []) },
           defaultHandler: { fetch: routes }, authorizeEndpoint: '/authorize', tokenEndpoint: '/oauth/token', clientRegistrationEndpoint: '/oauth/register',
-          scopesSupported: scopes, requiredScopes: ['notes:read'], resourceMetadata: { resource: origin + '/mcp', authorization_servers: [origin] },
+          scopesSupported: scopes, resourceMetadata: { resource: origin + '/mcp', authorization_servers: [origin] },
           clientIdMetadataDocumentEnabled: true, clientRegistrationTTL: undefined, accessTokenTTL: 3600, refreshTokenTTL: 2592000,
         });
         response = await provider.fetch(request, env, ctx);

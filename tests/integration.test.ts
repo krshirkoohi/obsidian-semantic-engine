@@ -48,10 +48,10 @@ describe('Cloudflare workerd, D1, KV, OAuth and MCP integration',()=>{
     expect((await h.call('/mcp',{headers:{Authorization:`Bearer ${SYNC_TOKEN}`}})).status).toBe(401);
   });
   it('publishes correct OAuth discovery and challenges',async()=>{
-    const response=await h.call('/mcp');expect(response.headers.get('WWW-Authenticate')).toContain('oauth-protected-resource');
+    const response=await h.call('/mcp');expect(response.headers.get('WWW-Authenticate')).toContain('oauth-protected-resource');expect(response.headers.get('WWW-Authenticate')).not.toContain('scope=');
     const metadataUrl=response.headers.get('WWW-Authenticate')!.match(/resource_metadata="([^"]+)"/)![1];
-    const protectedResource=await (await h.call(new URL(metadataUrl).pathname)).json() as any;expect(protectedResource.resource).toBe(ORIGIN+'/mcp');
-    const metadata=await (await h.call('/.well-known/oauth-authorization-server')).json() as any;expect(metadata.code_challenge_methods_supported).toContain('S256');expect(metadata.client_id_metadata_document_supported).toBe(true);
+    const protectedResource=await (await h.call(new URL(metadataUrl).pathname)).json() as any;expect(protectedResource.resource).toBe(ORIGIN+'/mcp');expect(protectedResource.scopes_supported).toBeUndefined();
+    const metadata=await (await h.call('/.well-known/oauth-authorization-server')).json() as any;expect(metadata.code_challenge_methods_supported).toContain('S256');expect(metadata.client_id_metadata_document_supported).toBe(true);expect(metadata.scopes_supported).toEqual(['notes:read','offline_access','notes:write']);
   });
   it('indexes only eligible Markdown and resolves graph links',async()=>{
     const result=await h.sync();expect(result.complete).toBe(true);expect(result.indexed_notes).toBe(2);
@@ -218,9 +218,22 @@ describe('R2 vault with real local R2, OAuth, sync and indexing',()=>{
   it('exposes tracked writes only with write consent, replays and reports index/delivery status',async()=>{
     const reader=await token(),writer=await token(true);
     const tools=await rpc(reader.access_token,'tools/list');
-    expect(tools.body.result.tools.map((t:any)=>t.name)).not.toContain('append_note');
+    const readNames=tools.body.result.tools.map((t:any)=>t.name);
+    expect(readNames).toEqual(['search','fetch','get_note','list_notes','get_context','sync_status']);
     const listed=await rpc(writer.access_token,'tools/list');
-    expect(listed.body.result.tools.map((t:any)=>t.name)).toContain('restore_revision');
+    const writeNames=listed.body.result.tools.map((t:any)=>t.name);
+    expect(writeNames).toEqual(['search','fetch','get_note','list_notes','get_context','sync_status','write_note','append_note','delete_note','restore_revision','list_note_revisions','get_note_revision','get_write_status']);
+    // Write consent upgrades a minimal scope request and persists across refresh_token renewal.
+    const reg2=await (await h.call('/oauth/register',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({client_name:'Refresh write client',redirect_uris:['https://client.example/callback'],grant_types:['authorization_code','refresh_token'],response_types:['code'],token_endpoint_auth_method:'none'})})).json() as any;
+    const verifier2=Array.from(randomBytes(48),b=>b.toString(16).padStart(2,'0')).join(''),challenge2=createHash('sha256').update(verifier2).digest('base64url');
+    const consent2=await h.call('/authorize?'+new URLSearchParams({client_id:reg2.client_id,redirect_uri:'https://client.example/callback',response_type:'code',scope:'notes:read',code_challenge:challenge2,code_challenge_method:'S256',resource:ORIGIN+'/mcp',state:'s2'}));
+    const html2=await consent2.text(),handle2=html2.match(/name="handle" value="([^"]+)"/)![1],cookie2=consent2.headers.getSetCookie().map(s=>s.split(';')[0]).join('; ');
+    const approved2=await h.call('/authorize',{method:'POST',headers:{Origin:ORIGIN,Cookie:cookie2,'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({handle:handle2,decision:'approve',password:PASSWORD,write:'yes'}).toString(),redirect:'manual'});
+    const code2=new URL(approved2.headers.get('Location')!).searchParams.get('code')!;
+    const tok2=await (await h.call('/oauth/token',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({grant_type:'authorization_code',client_id:reg2.client_id,redirect_uri:'https://client.example/callback',code:code2,code_verifier:verifier2,resource:ORIGIN+'/mcp'}).toString()})).json() as any;
+    expect((await rpc(tok2.access_token,'tools/list')).body.result.tools).toHaveLength(13);
+    const refreshed2=await (await h.call('/oauth/token',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({grant_type:'refresh_token',refresh_token:tok2.refresh_token,client_id:reg2.client_id,resource:ORIGIN+'/mcp'}).toString()})).json() as any;
+    expect((await rpc(refreshed2.access_token,'tools/list')).body.result.tools).toHaveLength(13);
     const call=async(name:string,args:any)=>{
       const r=await rpc(writer.access_token,'tools/call',{name,arguments:args});
       expect(r.body.result.isError).not.toBe(true);
