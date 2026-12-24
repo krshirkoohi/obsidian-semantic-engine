@@ -222,6 +222,7 @@ export class VaultCoordinator {
       CREATE TABLE IF NOT EXISTS index_outbox (
         seq INTEGER PRIMARY KEY,
         path TEXT NOT NULL,
+        old_path TEXT,
         kind TEXT NOT NULL,
         sha TEXT NOT NULL,
         deleted INTEGER NOT NULL DEFAULT 0,
@@ -644,12 +645,12 @@ export class VaultCoordinator {
           seq,
           at
         );
-        // Enqueue destination indexing; caller/indexer also retires old_path when path != old_path.
         sql.exec(
-          `INSERT OR REPLACE INTO index_outbox(seq, path, kind, sha, deleted, attempts, next_retry_at, last_error)
-           VALUES (?, ?, 'note', ?, 0, 0, 0, NULL)`,
+          `INSERT OR REPLACE INTO index_outbox(seq, path, old_path, kind, sha, deleted, attempts, next_retry_at, last_error)
+           VALUES (?, ?, ?, 'note', ?, 0, 0, 0, NULL)`,
           seq,
           input.path,
+          input.old_path!,
           newSha
         );
       } else {
@@ -1367,7 +1368,27 @@ export class VaultCoordinator {
         const rows = this.sql()
           .exec('SELECT * FROM index_outbox WHERE next_retry_at <= ? ORDER BY seq ASC LIMIT ?', now, limit)
           .toArray();
-        return Response.json({ items: rows });
+        const total = this.sql().exec<{ n: number }>('SELECT COUNT(*) AS n FROM index_outbox').toArray()[0]?.n ?? 0;
+        return Response.json({ items: rows, total_pending: total, head_seq: this.headSeq() });
+      }
+      if (url.pathname === '/outbox/ack' && request.method === 'POST') {
+        const body = (await request.json()) as { seq: number };
+        this.sql().exec('DELETE FROM index_outbox WHERE seq = ?', body.seq);
+        return Response.json({ acked: true });
+      }
+      if (url.pathname === '/outbox/fail' && request.method === 'POST') {
+        const body = (await request.json()) as { seq: number; error: string };
+        const row = this.sql().exec<{ attempts: number }>('SELECT attempts FROM index_outbox WHERE seq = ?', body.seq).toArray()[0];
+        const attempts = (row?.attempts ?? 0) + 1;
+        const backoffMs = Math.min(300_000, Math.pow(2, Math.min(attempts, 6)) * 5_000);
+        this.sql().exec(
+          'UPDATE index_outbox SET attempts = ?, next_retry_at = ?, last_error = ? WHERE seq = ?',
+          attempts,
+          Date.now() + backoffMs,
+          String(body.error || 'Index failed').slice(0, 200),
+          body.seq
+        );
+        return Response.json({ attempts, next_retry_at: Date.now() + backoffMs });
       }
       if (url.pathname === '/stats' && request.method === 'GET') {
         const activeNotes = this.sql().exec<{ n: number }>(`SELECT COUNT(*) AS n FROM heads WHERE kind = 'note' AND deleted = 0`).toArray()[0]?.n ?? 0;

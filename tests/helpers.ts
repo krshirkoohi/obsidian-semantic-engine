@@ -33,8 +33,10 @@ export async function harness(backend: "github" | "r2" = "github", extraBindings
   },{name:'services',modules:true,scriptPath:'tests/fixtures/services.mjs',compatibilityDate:'2026-10-01'}]}));
   const db=await mf.getD1Database('DB');
   const schema=await readFile('migrations/0001_initial.sql','utf8');
+  const schema2=await readFile('migrations/0002_delta_sync.sql','utf8');
   // D1 exec requires one SQL statement per line, including triggers.
   await db.exec(schema.replace(/CREATE TRIGGER[\s\S]*?END;/g,s=>s.replace(/\n/g,' ')).replace(/CREATE TABLE[\s\S]*?\);/g,s=>s.replace(/\n/g,' ')));
+  await db.exec(schema2.split('\n').filter(l=>l.trim()&&!l.trim().startsWith('--')).join('\n'));
   const bindings=await mf.getBindings();
   const call=(path:string,init:RequestInit={})=>mf.dispatchFetch(ORIGIN+path,init as any);
   const api=(path:string,method='GET',body?:unknown)=>call(path,{method,headers:{Authorization:`Bearer ${SYNC_TOKEN}`,'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});

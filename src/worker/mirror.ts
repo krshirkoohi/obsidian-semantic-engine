@@ -1,5 +1,6 @@
 import { openVault } from './vault';
 import { R2Vault } from './r2';
+import { DurableVaultClient } from './vault-client';
 import { parseNote, resolveLink } from './markdown';
 import type { Env } from './types';
 import { digest, MAX_NOTE_BYTES, type RemoteAttachment } from '../shared';
@@ -22,20 +23,21 @@ async function retire(env: Env, path: string, remove: boolean) {
     env.DB.prepare('DELETE FROM index_errors WHERE path=?').bind(path),
   ]);
 }
-async function indexNote(env: Env, path: string, sha: string, commit: string, content: string) {
+async function indexNote(env: Env, path: string, sha: string, commit: string, content: string, storeContent = true) {
   const parsed = await parseNote(path, sha, content);
   // Each model input is bounded below the 512-token model context for ordinary prose.
-  // Unusually dense text can still be token-truncated by the model; full text stays in D1.
+  // Unusually dense text can still be token-truncated by the model; full text stays in R2/D1.
   for (let i = 0; i < parsed.chunks.length; i += 20) {
     const part = parsed.chunks.slice(i, i + 20);
     const metadata = JSON.stringify({tags:parsed.tags,aliases:parsed.aliases,properties:parsed.properties}).slice(0,200);
     const vectors = await embed(env, part.map(c => `${parsed.title.slice(0, 80)}\n${c.heading.slice(0, 80)}\n${metadata}\n${c.content}`));
     await env.VECTORIZE.upsert(part.map((c, j) => ({ id: c.id, values: vectors[j] })));
   }
+  const storedContent = storeContent ? content : '';
   const queries = [
     env.DB.prepare('INSERT OR IGNORE INTO vector_gc(id) SELECT id FROM chunks WHERE path=?').bind(path),
     env.DB.prepare('DELETE FROM chunks WHERE path=?').bind(path),
-    env.DB.prepare(`INSERT OR REPLACE INTO notes(path,sha,source_commit,title,content,properties,tags,aliases,date,date_source,indexed_at,active) VALUES(?,?,?,?,?,?,?,?,?,?,?,1)`).bind(path, sha, commit, parsed.title, content, JSON.stringify(parsed.properties), JSON.stringify(parsed.tags), JSON.stringify(parsed.aliases), parsed.date, parsed.dateSource, new Date().toISOString()),
+    env.DB.prepare(`INSERT OR REPLACE INTO notes(path,sha,source_commit,title,content,properties,tags,aliases,date,date_source,indexed_at,active) VALUES(?,?,?,?,?,?,?,?,?,?,?,1)`).bind(path, sha, commit, parsed.title, storedContent, JSON.stringify(parsed.properties), JSON.stringify(parsed.tags), JSON.stringify(parsed.aliases), parsed.date, parsed.dateSource, new Date().toISOString()),
     ...parsed.chunks.map(c => env.DB.prepare('INSERT INTO chunks(id,path,heading,content,line_start,line_end) VALUES(?,?,?,?,?,?)').bind(c.id, path, c.heading, c.content, c.lineStart, c.lineEnd)),
     env.DB.prepare('DELETE FROM raw_links WHERE source=?').bind(path),
     ...parsed.links.map(target => env.DB.prepare('INSERT OR IGNORE INTO raw_links(source,target) VALUES (?,?)').bind(path, target)),
@@ -72,11 +74,103 @@ async function indexAttachment(env: Env, att: RemoteAttachment, commit: string) 
     env.DB.prepare('DELETE FROM vector_gc WHERE id=?').bind(chunkId),
   ]);
 }
-async function collectGarbage(env: Env) {
-  const ids = await env.DB.prepare('SELECT id FROM vector_gc LIMIT 1000').all<{id: string}>();
+async function collectGarbage(env: Env, limit = 1000) {
+  const ids = await env.DB.prepare('SELECT id FROM vector_gc LIMIT ?').bind(limit).all<{id: string}>();
   if (!ids.results.length) return;
   await env.VECTORIZE.deleteByIds(ids.results.map(x => x.id));
   await env.DB.batch(ids.results.map(x => env.DB.prepare('DELETE FROM vector_gc WHERE id=?').bind(x.id)));
+}
+async function updateLinksForPaths(env: Env, changedPaths: string[]) {
+  if (!changedPaths.length) return;
+  const affectedSources = new Set<string>(changedPaths);
+  // Find any notes whose raw_links reference the changed path or its basename.
+  const targetKeys = new Set<string>();
+  for (const p of changedPaths) {
+    targetKeys.add(p);
+    targetKeys.add(p.replace(/\.md$/i, ''));
+    const base = p.split('/').pop() || p;
+    targetKeys.add(base);
+    targetKeys.add(base.replace(/\.md$/i, ''));
+  }
+  const keys = [...targetKeys];
+  for (let i = 0; i < keys.length; i += 40) {
+    const part = keys.slice(i, i + 40);
+    const incoming = await env.DB.prepare(`SELECT DISTINCT source FROM raw_links WHERE target IN (${part.map(() => '?').join(',')})`).bind(...part).all<{source: string}>();
+    for (const r of incoming.results) affectedSources.add(r.source);
+  }
+  const notes = await env.DB.prepare('SELECT path,aliases FROM notes WHERE active=1').all<{path: string; aliases: string}>();
+  const paths = new Set(notes.results.map(n => n.path)), aliases = new Map<string, string[]>();
+  for (const n of notes.results) for (const a of JSON.parse(n.aliases) as string[]) aliases.set(a, [...(aliases.get(a) || []), n.path]);
+
+  const sources = [...affectedSources];
+  const queries: D1PreparedStatement[] = [];
+  for (const src of sources) {
+    queries.push(env.DB.prepare('DELETE FROM links WHERE source=?').bind(src));
+    if (!paths.has(src)) continue;
+    const raw = await env.DB.prepare('SELECT target FROM raw_links WHERE source=?').bind(src).all<{target: string}>();
+    for (const link of raw.results) {
+      const target = resolveLink(src, link.target, paths, aliases);
+      if (target) queries.push(env.DB.prepare('INSERT OR IGNORE INTO links(source,target) VALUES(?,?)').bind(src, target));
+    }
+  }
+  for (let i = 0; i < queries.length; i += 50) await env.DB.batch(queries.slice(i, i + 50));
+}
+async function syncMirrorFromOutbox(env: Env, vault: DurableVaultClient) {
+  const started = Date.now();
+  const batch = await vault.outbox(8);
+  const changedPaths = new Set<string>();
+  let processed = 0, failed = 0;
+  for (const item of batch.items) {
+    if (Date.now() - started > 20000) break;
+    try {
+      if (item.old_path) {
+        await retire(env, item.old_path, true);
+        changedPaths.add(item.old_path);
+      }
+      if (item.deleted) {
+        await retire(env, item.path, true);
+      } else if (item.kind === 'attachment') {
+        const atts = (await vault.listAttachments()).attachments;
+        const att = atts.find(a => a.path === item.path);
+        if (att) await indexAttachment(env, att, String(batch.head_seq));
+      } else {
+        const content = await vault.blob(item.sha);
+        if (new TextEncoder().encode(content).length > MAX_NOTE_BYTES) throw new Error('Note is too large.');
+        await indexNote(env, item.path, item.sha, String(batch.head_seq), content, false);
+      }
+      changedPaths.add(item.path);
+      await vault.ackOutbox(item.seq);
+      processed++;
+    } catch (err) {
+      failed++;
+      const msg = err instanceof Error ? err.message : 'Index failed.';
+      await env.DB.prepare('INSERT OR REPLACE INTO index_errors(path,sha,error,attempted_at) VALUES(?,?,?,?)')
+        .bind(item.path, item.sha, 'Could not index this revision. Check note size/YAML and Cloudflare AI/Vectorize bindings.', new Date().toISOString())
+        .run();
+      await vault.failOutbox(item.seq, msg);
+    }
+  }
+  if (changedPaths.size > 0) await updateLinksForPaths(env, [...changedPaths]);
+  let gcPending = false;
+  try { await collectGarbage(env, 200); } catch { gcPending = true; }
+  const remaining = Math.max(0, batch.total_pending - processed);
+  const indexedRow = await env.DB.prepare('SELECT COUNT(*) AS n FROM notes WHERE active=1').first<{n: number}>();
+  const indexedNotes = indexedRow?.n ?? 0;
+  const report = {
+    source_commit: String(batch.head_seq),
+    source_notes: indexedNotes + remaining,
+    indexed_notes: indexedNotes,
+    remaining,
+    failed_this_batch: failed,
+    processed,
+    last_attempt: new Date().toISOString(),
+    gc_pending: gcPending,
+    complete: remaining === 0,
+  };
+  await state(env, 'sync', report);
+  if (!remaining) await state(env, 'last_complete', { commit: String(batch.head_seq), at: new Date().toISOString() });
+  await env.DB.prepare("DELETE FROM state WHERE key='last_error'").run();
+  return { ...report, continue: remaining > failed };
 }
 async function rebuildLinks(env: Env) {
   const notes = await env.DB.prepare('SELECT path,aliases FROM notes WHERE active=1').all<{path: string; aliases: string}>();
@@ -91,8 +185,10 @@ async function rebuildLinks(env: Env) {
   await env.DB.batch(queries);
 }
 export async function syncMirror(env: Env) {
+  const vault = openVault(env);
+  if (vault instanceof DurableVaultClient) return syncMirrorFromOutbox(env, vault);
   const started = Date.now();
-  const vault = openVault(env), snapshot = await vault.list();
+  const snapshot = await vault.list();
   const attList = vault instanceof R2Vault ? (await vault.listAttachments()).attachments : [];
   const attMap = new Map(attList.map(a => [a.path, a]));
   const allItems = [

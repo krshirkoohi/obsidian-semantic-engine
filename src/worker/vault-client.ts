@@ -250,4 +250,20 @@ export class DurableVaultClient implements TrackedR2Vault {
   async stats() {
     return this.json<Record<string, unknown>>('/stats');
   }
+
+  async outbox(limit = 8): Promise<{
+    items: { seq: number; path: string; old_path: string | null; kind: 'note' | 'attachment'; sha: string; deleted: number; attempts: number }[];
+    total_pending: number;
+    head_seq: number;
+  }> {
+    return this.json(`/outbox?limit=${Math.max(1, Math.min(32, limit))}`);
+  }
+
+  async ackOutbox(seq: number) {
+    return this.json<{ acked: true }>('/outbox/ack', 'POST', { seq });
+  }
+
+  async failOutbox(seq: number, error: string) {
+    return this.json<{ attempts: number; next_retry_at: number }>('/outbox/fail', 'POST', { seq, error });
+  }
 }
