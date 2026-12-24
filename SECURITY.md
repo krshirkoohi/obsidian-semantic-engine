@@ -1,6 +1,6 @@
 # Security and privacy
 
-Included Markdown goes to a private Cloudflare R2 bucket or a private GitHub repository. Cloudflare D1 holds note text and metadata; Workers AI processes text into embeddings; Vectorize stores them. Connected AI clients receive tool results. This is not end-to-end encrypted processing: these providers and account owners are within the trust boundary.
+Included Markdown and supported attachments go to a private Cloudflare R2 bucket, or Markdown goes to a private GitHub repository on the legacy backend. Cloudflare D1 holds search chunks and metadata; Workers AI processes note text into embeddings; Vectorize stores them. Attachment binary contents are not indexed or sent for embedding; only filename and type are searchable. Connected AI clients receive tool results. This is not end-to-end encrypted processing: these providers and account owners are within the trust boundary.
 
 One deployment serves one vault. Every authorised reader can access all included notes. Use separate deployments for unrelated users.
 
@@ -11,7 +11,7 @@ One deployment serves one vault. Every authorised reader can access all included
 - `OWNER_PASSWORD`: a separate random 32-byte password used to grant OAuth connections.
 - OAuth tokens: issued and verified by the maintained Cloudflare provider, bound to the MCP resource. The application enforces scopes; writes require deployment permission and consent.
 
-The installer excludes private credentials from Git. URLs and distributable plugins contain no secrets. The device token uses local storage, not an OS keychain. Software with access to the device profile, including other trusted community plugins, can access it.
+The installer excludes private credentials from Git. URLs and distributable plugins contain no secrets. The device token uses per-device plugin storage, not an OS keychain. Software with access to the device profile, including other trusted community plugins, can access it.
 
 ## Controls
 
@@ -19,7 +19,7 @@ All `/api/*` routes require a device token; MCP requires verified OAuth. Missing
 
 Consent uses a browser-bound, one-use handle and secure cookie. POSTs require the configured origin. Client names and domains are escaped. Connection attempts are rate-limited; responses disable caching and framing. GitHub redirects are not followed with credentials.
 
-Only safe relative Markdown paths are eligible. Hidden folders, reserved filesystem names, symlinks, binary files, excluded paths and conflict copies are omitted. Writes check revisions. Request and note sizes are bounded. Stale vector hits must resolve to an active D1 chunk.
+Only safe relative paths are eligible. Hidden folders, reserved filesystem names, symlinks, excluded paths and conflict copies are omitted. Setup import accepts only Markdown, plain text and HTML note exports and rejects binary files. Attachment sync accepts supported lightweight file types up to 10 MiB and indexes metadata only. Writes check revisions. Request and note sizes are bounded. Stale vector hits must resolve to an active D1 chunk.
 
 ## Limits
 

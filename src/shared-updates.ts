@@ -2,11 +2,9 @@ export const UPSTREAM_REPO = 'krshirkoohi/obsidian-semantic-engine';
 export const DEFAULT_UPDATE_CHANNEL = 'stable' as const;
 
 export const EMBEDDED_CHANGELOG = [
-  '- One-click Cloudflare setup with automatic resource naming and migrations.',
-  '- Built-in /setup wizard for sealing private credentials, QR pairing, Apple Notes import and ChatGPT setup.',
-  '- Lightweight R2 attachment sync (PDFs, images, audio up to 10 MiB; title/type searchable only, videos excluded).',
-  '- Live sync progress and quit protection in Obsidian.',
-  '- Verified 1-click updates with pre-update backup and automatic rollback.',
+  '- Safer setup import: only Markdown, plain text and HTML note exports are accepted; PDFs and other binary files are rejected instead of indexed as raw text.',
+  '- Clearer first-run setup: masked Owner Password by default, configured vault name carried through, and current engine and attachment diagnostics.',
+  '- Handover documentation refresh for delta sync, attachment sync, current limits, Vectorize 384/cosine and deploy secret fields.',
 ].join('\n');
 
 const PLACEHOLDER_PATTERNS = [
@@ -124,7 +122,7 @@ export const FREE_TIER_GUARDRAILS: CostGuardrail[] = [
     id: 'r2',
     label: 'Cloudflare R2 note storage',
     freeLimit: '10 GB/month storage, 1M writes/month, 10M reads/month',
-    billableWarning: 'A personal Markdown vault (up to 5,000 notes) is typically under 50 MB (0.5% of the free tier). Storing large attachments or exceeding 10 GB incurs R2 charges.',
+    billableWarning: 'A personal Markdown vault is typically far below 10 GB. Attachments, revision history and backups also use storage; exceeding 10 GB incurs R2 charges.',
   },
   {
     id: 'ai',
@@ -234,6 +232,43 @@ export function htmlToMarkdown(html: string, fallbackTitle = ''): string {
   if (!text && fallbackTitle) return `# ${fallbackTitle}\n`;
   if (fallbackTitle && !/^#\s+/.test(text)) return `# ${fallbackTitle}\n\n${text}\n`;
   return text + '\n';
+}
+
+export type ImportFormat = 'md' | 'html' | 'txt';
+
+export function validateImportFile(
+  filename: string,
+  content: string,
+  declaredFormat?: string
+): { ok: true; format: ImportFormat } | { ok: false; reason: string } {
+  const ext = filename.split('.').pop()?.toLowerCase() || '';
+  const format: ImportFormat | null =
+    ext === 'md' || ext === 'markdown' ? 'md' :
+    ext === 'html' || ext === 'htm' ? 'html' :
+    ext === 'txt' ? 'txt' : null;
+  if (!format) {
+    return { ok: false, reason: 'Only Markdown (.md), plain text (.txt) and HTML (.html) note exports can be imported here. Sync PDFs and images through Obsidian attachments instead.' };
+  }
+  if (declaredFormat && declaredFormat !== format) {
+    return { ok: false, reason: 'The file extension and declared import format do not match, so the file was skipped for safety.' };
+  }
+  const head = content.slice(0, 32);
+  const binarySignature =
+    head.startsWith('%PDF-') ||
+    head.startsWith('\x89PNG') ||
+    head.startsWith('\xff\xd8\xff') ||
+    head.startsWith('GIF87a') ||
+    head.startsWith('GIF89a') ||
+    head.startsWith('PK\x03\x04') ||
+    head.startsWith('RIFF');
+  const controlChars = [...content.slice(0, 4096)].filter(ch => {
+    const code = ch.charCodeAt(0);
+    return code === 0 || (code < 32 && ch !== '\n' && ch !== '\r' && ch !== '\t');
+  }).length;
+  if (binarySignature || controlChars > 8) {
+    return { ok: false, reason: 'This looks like a binary file, so it was not imported or indexed. Sync PDFs and images through Obsidian attachments instead.' };
+  }
+  return { ok: true, format };
 }
 
 export function sanitiseImportFilename(rawName: string, folder = 'Imported'): string {

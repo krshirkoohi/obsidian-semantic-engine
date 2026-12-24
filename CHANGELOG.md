@@ -2,6 +2,12 @@
 
 Plain-English summary of each release.
 
+## 0.4.2
+
+- **Safer setup import:** The browser wizard and server now accept only Markdown, plain text and HTML note exports. PDFs and other binary files are rejected instead of being indexed as raw text. Sync PDFs and images through Obsidian attachments instead, where only filename and type are searchable.
+- **Clearer first-run setup:** The generated Owner Password is masked by default with a show control, the configured vault name carries into setup, diagnostics report the current vault engine and attachment counts, and stale 5,000-note wording is removed from the Durable Object path.
+- **Handover documentation refresh:** README and setup, architecture, security, operations, install, R2, deployment and verification docs now describe delta sync, attachment sync, current limits, Vectorize 384/cosine and deploy secret fields accurately.
+
 ## 0.4.1
 
 - **iOS / mobile startup crash fix:** Defer vault file-event registration (`create`, `modify`, `delete`, `rename`) until after `workspace.onLayoutReady` so Obsidian's startup file-indexing scan no longer floods IndexedDB with thousands of concurrent state writes on mobile.

@@ -1,6 +1,6 @@
 # Architecture and consistency
 
-The plugin sends Markdown through an authenticated Worker. R2 or a private GitHub repository holds shared revisions; devices keep local working copies. Only the Worker holds a GitHub token when that backend is selected. A singleton Durable Object serialises mirror refreshes. A five-minute schedule catches direct source changes and missed refreshes.
+The plugin sends Markdown and lightweight attachments through an authenticated Worker. On the recommended R2 deployment, immutable revisions and attachments live in R2, while a per-vault `VaultCoordinator` SQLite Durable Object holds active heads, the ordered change journal, device cursors, idempotent operation records and the indexing outbox. A `MirrorCoordinator` serialises search-index refreshes. A 15-minute schedule catches missed work and runs maintenance. Legacy R2 manifest and private GitHub backends remain available for existing deployments; only the Worker holds a GitHub token when that backend is selected.
 
 ```mermaid
 erDiagram
@@ -33,19 +33,21 @@ erDiagram
   }
 ```
 
-Baselines and the device token use Obsidian's per-device local storage. Shared settings contain only the server address and switches. No `.obsidian/` file is uploaded.
+Sync state uses IndexedDB on the device, with legacy local-storage fallback where needed. The device token stays in per-device storage, not shared vault settings. Shared settings contain only the server address and switches. No `.obsidian/` file is uploaded.
 
 ## Sync
 
-Compare the last shared baseline with both current copies. A changed copy can replace an unchanged one. Two changed copies produce a conflict. Content equality reconciles an upload whose acknowledgement was lost. Writes use an expected revision: GitHub checks blob SHAs and R2 conditionally commits its manifest with an ETag. Stale edits fail.
+On the R2 Durable Object engine, devices pull ordered delta events by cursor and push bounded batches of operations. Writes are idempotent, check the expected revision, and publish the immutable R2 object before committing the new head in SQLite. Deletions are soft tombstones; immutable revisions are retained. A stale cursor returns `410 Gone` and the plugin recovers through snapshot plus delta.
+
+Compare the last shared baseline with both current copies. A changed copy can replace an unchanged one. Two changed copies produce a conflict. Content equality reconciles an upload whose acknowledgement was lost. Legacy GitHub writes check blob SHAs; legacy R2 manifest writes conditionally commit with an ETag. Stale edits fail.
 
 Each completed operation saves its baseline. Failure leaves the previous baseline intact. Failed uploads prevent pending remote deletions in that pass, protecting renames. Downloaded changes check local content again before replacement. Remote deletions use Obsidian's local trash.
 
 ## Mirror
 
-Read a consistent source snapshot: a GitHub commit, immutable tree and blobs by SHA, or an R2 manifest and immutable revisions. Reject truncated inventories. Ignore symlinks, hidden/excluded paths and non-Markdown files. Case-only filename collisions block sync.
+Read a consistent source snapshot: Durable Object active heads backed by immutable R2 revisions, a legacy R2 manifest, or a GitHub commit with immutable tree and blobs by SHA. Reject truncated inventories. Ignore symlinks and hidden/excluded paths. Supported attachments are indexed by filename and type only. Case-only filename collisions block sync.
 
-Hide changed notes until the replacement is indexed. Chunk IDs hash the path, source revision and position. Upsert vectors, then atomically replace the note and chunks in D1. Hydrate search hits only through active D1 chunks, so stale vectors cannot return stale text. A garbage-collection table retries old vector deletion. Failed embedding keeps the old revision hidden and reports an error.
+The indexing outbox drains in bounded passes with a five-retry cap. Chunk IDs hash the path, source revision and position. Upsert vectors, then atomically replace the note metadata and chunks in D1. Full note bodies are fetched from R2 for exact reads and context rather than duplicated as a second source of truth. Hydrate search hits only through active D1 chunks, so stale vectors cannot return stale text. A garbage-collection table retries old vector deletion. Failed embedding reports an error and leaves the note pending or dead-lettered after retries.
 
 Batches handle at most eight notes and stop starting new notes after 20 seconds. Remaining work schedules an alarm; an all-error batch waits for the scheduled retry. Vectorize mutations are asynchronous, so completed D1 ingestion can briefly precede semantic visibility. Lexical retrieval remains available for indexed notes.
 

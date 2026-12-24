@@ -3,7 +3,7 @@ import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 import { build } from 'esbuild';
 import { mkdir, readFile } from 'node:fs/promises';
 import { digest, MAX_NOTE_BYTES } from '../src/shared';
-import { fetchLatestRelease, formatD1QuotaError, htmlToMarkdown, isNewerVersion, isPlaceholderSecret, parseGitHubRelease, sanitiseImportFilename } from '../src/shared-updates';
+import { fetchLatestRelease, formatD1QuotaError, htmlToMarkdown, isNewerVersion, isPlaceholderSecret, parseGitHubRelease, sanitiseImportFilename, validateImportFile } from '../src/shared-updates';
 import { applyPluginUpdate, checkLatestPluginRelease, type PluginFsAdapter } from '../src/plugin/updater';
 import { deriveResourceNames, runSafeDeploy } from '../scripts/cf-deploy.mjs';
 
@@ -33,7 +33,8 @@ async function freshOneClickHarness(extraBindings: Record<string, string> = {}) 
           // Fresh one-click deploy: NO OWNER_PASSWORD, NO SYNC_TOKEN, NO PUBLIC_URL!
           bindings: {
             STORAGE_BACKEND: 'r2',
-            VAULT_NAME: 'My Vault',
+            VAULT_ENGINE: 'do',
+            VAULT_NAME: 'Configured Fresh Vault',
             EXCLUDED_PREFIXES: 'Private\nTemplates',
             ENABLE_CHATGPT_WRITES: 'false',
             UPDATE_CHANNEL: 'stable',
@@ -42,7 +43,7 @@ async function freshOneClickHarness(extraBindings: Record<string, string> = {}) 
           r2Buckets: { VAULT_R2: 'example-vault' },
           d1Databases: { DB: 'example-db' },
           kvNamespaces: { OAUTH_KV: 'example-oauth' },
-          durableObjects: { MIRROR: { className: 'MirrorCoordinator', useSQLite: true } },
+          durableObjects: { MIRROR: { className: 'MirrorCoordinator', useSQLite: true }, VAULT: { className: 'VaultCoordinator', useSQLite: true } },
           serviceBindings: {
             AI: { name: 'services', entrypoint: 'FakeAI' },
             VECTORIZE: { name: 'services', entrypoint: 'FakeVectors' },
@@ -54,11 +55,13 @@ async function freshOneClickHarness(extraBindings: Record<string, string> = {}) 
   );
   const db = await mf.getD1Database('DB');
   const schema = await readFile('migrations/0001_initial.sql', 'utf8');
+  const schema2 = await readFile('migrations/0002_delta_sync.sql', 'utf8');
   await db.exec(
     schema
       .replace(/CREATE TRIGGER[\s\S]*?END;/g, s => s.replace(/\n/g, ' '))
       .replace(/CREATE TABLE[\s\S]*?\);/g, s => s.replace(/\n/g, ' '))
   );
+  await db.exec(schema2.split('\n').filter(l => l.trim() && !l.trim().startsWith('--')).join('\n'));
   const bindings = await mf.getBindings();
   const call = (path: string, init: RequestInit = {}) => mf.dispatchFetch(FRESH_ORIGIN + path, init as any);
   const sync = async () => {
@@ -87,7 +90,12 @@ describe('non-developer onboarding, Apple Notes import, privacy boundary and upd
       // 2. First-run /setup renders seal form, then POST /setup/seal locks credentials privately in KV.
       const setupGet = await h.call('/setup');
       expect(setupGet.status).toBe(200);
-      expect(await setupGet.text()).toContain('Seal your private vault');
+      const setupHtml = await setupGet.text();
+      expect(setupHtml).toContain('Seal your private vault');
+      expect(setupHtml).toContain('value="Configured Fresh Vault"');
+      expect(setupHtml).toContain('type="password" id="ownerPassword"');
+      expect(setupHtml).toContain('Show password');
+      expect(setupHtml).toContain('no fixed 5,000-note cap');
 
       const ownerPassword = 'vault-private-passphrase-2026-secure-0001';
       const sealForm = new URLSearchParams({ vault_name: "Example Vault", owner_password: ownerPassword });
@@ -146,6 +154,9 @@ describe('non-developer onboarding, Apple Notes import, privacy boundary and upd
           files: [
             { filename: 'Lisbon Summer Plan.html', content: appleNoteHtml, format: 'html', folder: 'Apple Notes' },
             { filename: 'TooHuge.md', content: 'x'.repeat(MAX_NOTE_BYTES + 100), format: 'md', folder: 'Apple Notes' },
+            { filename: 'Boiler Receipt.pdf', content: '%PDF-1.4\nSECRET_PDF_BODY_7741\n%%EOF', format: 'md', folder: 'Apple Notes' },
+            { filename: 'Archive.zip', content: 'PK\x03\x04SECRET_ZIP_BODY', format: 'txt', folder: 'Apple Notes' },
+            { filename: 'Disguised.md', content: '%PDF-1.4\nSECRET_PDF_BODY_7741\n%%EOF', format: 'md', folder: 'Apple Notes' },
           ],
         }),
       });
@@ -153,7 +164,7 @@ describe('non-developer onboarding, Apple Notes import, privacy boundary and upd
       const importJson = await importRes.json() as { imported_count: number; imported: string[]; skipped: { filename: string }[] };
       expect(importJson.imported_count).toBe(1);
       expect(importJson.imported).toEqual(['Apple Notes/Lisbon Summer Plan.md']);
-      expect(importJson.skipped.map(s => s.filename)).toEqual(['TooHuge.md']);
+      expect(importJson.skipped.map(s => s.filename)).toEqual(['TooHuge.md', 'Boiler Receipt.pdf', 'Archive.zip', 'Disguised.md']);
 
       // Index imported notes and ask first semantic question right in /setup!
       expect((await h.sync()).complete).toBe(true);
@@ -166,6 +177,14 @@ describe('non-developer onboarding, Apple Notes import, privacy boundary and upd
       const searchData = await searchRes.json() as { results: { id: string; text: string }[] };
       expect(searchData.results[0]?.id).toBe('Apple Notes/Lisbon Summer Plan.md');
       expect(searchData.results[0]?.text).toContain('- [x] Renew passport');
+
+      const secretSearchRes = await h.call('/setup/search', {
+        method: 'POST',
+        headers: { Origin: FRESH_ORIGIN, Cookie: sessionCookie, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: 'SECRET_PDF_BODY_7741' }),
+      });
+      const secretSearchData = await secretSearchRes.json() as { results: { text: string }[] };
+      expect(secretSearchData.results.some(r => r.text.includes('SECRET_PDF_BODY_7741'))).toBe(false);
 
       // 5. Privacy boundary: Support Mode is OFF by default, opt-in diagnostics contain ZERO note content/titles/paths, and revoke works instantly.
       expect((await h.call('/support/diagnostics')).status).toBe(401);
@@ -454,6 +473,10 @@ describe('non-developer onboarding, Apple Notes import, privacy boundary and upd
     expect(isNewerVersion('0.3.1', '0.3.1')).toBe(false);
     expect(isNewerVersion('0.3.0', '0.3.1')).toBe(false);
     expect(sanitiseImportFilename('Folder/Café: Notes?.html', 'Apple Notes')).toBe('Apple Notes/Café Notes.md');
+    expect(validateImportFile('Note.md', '# Hello', 'md')).toEqual({ ok: true, format: 'md' });
+    expect(validateImportFile('Boiler Receipt.pdf', '%PDF-1.4 SECRET', 'md').ok).toBe(false);
+    expect(validateImportFile('Disguised.txt', '%PDF-1.4 SECRET', 'txt').ok).toBe(false);
+    expect(validateImportFile('Note.md', '# Hello', 'html').ok).toBe(false);
     expect(htmlToMarkdown('<h2>Groceries</h2><ul><li>Milk</li></ul>')).toContain('## Groceries');
     expect(parseGitHubRelease({ tag_name: 'v1.0.0', body: 'Hello' })?.version).toBe('1.0.0');
   });

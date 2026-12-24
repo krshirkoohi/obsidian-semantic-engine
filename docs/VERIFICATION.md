@@ -1,6 +1,12 @@
 # Verification record
 
-## Version 0.2.1
+## Current verification approach
+
+Automated tests run the production Worker in Cloudflare's local runtime through Miniflare, with real local D1, KV, R2 and Durable Objects. GitHub, Workers AI and Vectorize use controlled fixtures where noted. Coverage includes OAuth and MCP, delta sync, offline queueing, conflicts, attachment byte equality and metadata-only search, setup sealing, Apple Notes import, binary import rejection, placeholder-secret rejection, update checksum and rollback behaviour, Support Mode privacy, and fresh one-click onboarding with both MirrorCoordinator and VaultCoordinator bound.
+
+Automated tests do not replace physical Mac and iPhone acceptance, a fresh Cloudflare account deploy, or a live usage and billing audit. Record those separately with dates, versions and exact errors.
+
+## Historical version 0.2.1
 
 - Neutral product documentation, configuration defaults, test fixtures and release metadata. Existing storage identifiers, MCP URL, plugin ID and OAuth scopes are unchanged.
 - OAuth consent form uses a same-origin referrer policy, a validated callback origin in the content security policy and a browser-bound, one-use consent cookie. Copied passwords with surrounding whitespace are accepted when the stored secret has none.

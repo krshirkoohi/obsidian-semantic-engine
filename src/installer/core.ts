@@ -269,7 +269,7 @@ export async function installObsidianPlugin(options: {
     await copyFile(join(sourceDir, file), join(pluginDir, file));
   }
 
-  // Write or update non-secret plugin settings (device token stays in per-device localStorage).
+  // Write or update non-secret plugin settings (device token stays in per-device storage).
   const dataPath = join(pluginDir, 'data.json');
   let settings: { server: string; enabled: boolean; intervalSeconds: number } = { server: origin, enabled: false, intervalSeconds: 60 };
   if (existsSync(dataPath)) {

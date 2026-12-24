@@ -32,7 +32,7 @@ npm run backup
 npm run backup -- --all-history
 ```
 
-This downloads `vault/manifest.json` and revision objects into a private `~/Backups/<bucket>-YYYY-MM-DD/` folder, verifies every revision's SHA-256 digest and exports all active notes as plain Markdown under `notes/`.
+For legacy manifest deployments, this downloads `vault/manifest.json` and revision objects into a private `~/Backups/<bucket>-YYYY-MM-DD/` folder, verifies every revision's SHA-256 digest and exports all active notes as plain Markdown under `notes/`. Durable Object deployments also create daily checksummed R2 backup snapshots automatically; keep an independent bucket or account-level backup as well, because snapshots in the same bucket do not protect against bucket or account loss.
 
 To rebuild the mirror, provision fresh D1 and Vectorize resources together, apply the schema and change both bindings. Keep the same source vault. The next refresh imports it. Check the replacement before deleting old stores, and do not share stores between two active coordinators.
 

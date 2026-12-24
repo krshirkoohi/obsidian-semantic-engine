@@ -4,8 +4,8 @@ Your deployment owner gives you a server URL and **device sync token** through a
 
 ## Desktop
 
-1. Install via **BRAT** (recommended for macOS and iOS): add `krshirkoohi/obsidian-semantic-engine` in BRAT and check for updates to receive the latest release (`0.3.1`).
-2. Or download `semantic-engine-0.3.1.zip` from [releases](https://github.com/krshirkoohi/obsidian-semantic-engine/releases) and extract it into `.obsidian/plugins/` inside your vault (`.obsidian/plugins/semantic-engine/main.js`, `manifest.json` and `styles.css`).
+1. Install via **BRAT** (recommended for macOS and iOS): add `krshirkoohi/obsidian-semantic-engine` in BRAT and check for updates to receive the latest release.
+2. Or download the latest `semantic-engine-<version>.zip` from [releases](https://github.com/krshirkoohi/obsidian-semantic-engine/releases) and extract it into `.obsidian/plugins/` inside your vault (`.obsidian/plugins/semantic-engine/main.js`, `manifest.json` and `styles.css`).
 3. Enable community plugins in Obsidian, reload the app and enable **Semantic Engine**.
 4. Open **Settings → Semantic Engine**. Enter the server URL and device sync token, then click **Test** to confirm connectivity.
 5. Review the upload notice and exclusions, then enable sync.
@@ -21,7 +21,7 @@ Use the same vault name across devices for Obsidian deep links. The deployment's
 
 Local-only notes upload. Remote-only notes download. Identical notes establish a baseline. Different notes at the same path create a conflict: your local note stays in place, and the remote copy appears under **Semantic Engine Conflicts**.
 
-The default server excludes `Private/` and `Templates/`, hidden folders, conflict copies and non-Markdown data. Decide exclusions before the first upload. Back up your real vault and start with a non-sensitive test folder or a separate test vault before using real notes. Excluding a previously uploaded note does not erase stored revision history.
+The default server excludes `Private/` and `Templates/`, hidden folders and conflict copies. Markdown notes sync as notes; supported lightweight attachments up to 10 MiB sync through Obsidian with filename and type searchable only. Decide exclusions before the first upload. Back up your real vault and start with a non-sensitive test folder or a separate test vault before using real notes. Excluding a previously uploaded note does not erase stored revision history.
 
 ## Device acceptance check
 

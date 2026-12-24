@@ -1,6 +1,6 @@
 # Obsidian Semantic Engine
 
-**Version 0.3.1:** a self-hosted, single-owner knowledge base for Obsidian and MCP-compatible AI clients. Choose Cloudflare R2 (with tracked AI writes, device receipts and revision recovery) or the original private GitHub backend.
+**Version 0.4.2:** a self-hosted, single-owner knowledge base for Obsidian and MCP-compatible AI clients. The recommended Cloudflare R2 deployment uses cursor delta sync, tracked AI writes, device receipts, attachment sync and revision recovery. The original private GitHub backend remains available for existing deployments.
 
 Search your Obsidian notes by meaning from ChatGPT, Claude, Codex and other compatible clients. Follow note links and read current revisions. Keep Markdown in private cloud storage with a derived search index on your Cloudflare account.
 
@@ -22,7 +22,7 @@ The R2 deployment, tracked MCP writes, revision recovery and native OAuth connec
 ```mermaid
 flowchart TD
   O["Obsidian devices"] <-->|"Device token and revision checks"| W["Cloudflare Worker"]
-  W <-->|"Markdown and history"| G["Private R2 or GitHub vault"]
+  W <-->|"Delta sync, revisions and attachments"| G["Private R2 vault or legacy GitHub vault"]
   G -->|"Snapshot import"| M["D1, Vectorize and Workers AI"]
   C["AI clients"] <-->|"OAuth and MCP"| W
   W <-->|"Search and source passages"| M
@@ -34,7 +34,7 @@ The code repository and each owner's private vault are separate. R2 or GitHub ho
 
 | Feature | Behaviour |
 |---|---|
-| Sync | Markdown creates, edits, deletes and file/folder renames; local changes survive offline periods. |
+| Sync | Markdown creates, edits, deletes and file/folder renames through cursor delta sync on R2; local changes survive offline periods. Lightweight attachments up to 10 MiB sync through Obsidian. |
 | Conflicts | Keeps the local note and saves the remote copy. Does not guess which edit wins. |
 | Search | Workers AI embeddings plus D1 FTS5, combined by reciprocal rank fusion. |
 | Structure | YAML properties, tags, aliases, headings, source lines, wikilinks, Markdown links and backlinks. |
@@ -42,17 +42,17 @@ The code repository and each owner's private vault are separate. R2 or GitHub ho
 | Citations | Revision-aware source citations; immutable GitHub commit URLs on the GitHub backend; native Obsidian links. |
 | ChatGPT | OAuth 2.1, PKCE, consent, expiring tokens and refresh. Read access by default. |
 | Optional writes | Deployment setting plus explicit consent; every change checks the current source revision. |
-| Recovery | Serial mirror refreshes, bounded batches, retry alarms, a five-minute catch-up schedule and stale-vector filtering. |
+| Recovery | Immutable R2 revisions, soft deletion tombstones, daily checksummed backup snapshots, bounded indexing batches, retry alarms, a 15-minute catch-up schedule and stale-vector filtering. |
 
 ## Boundaries
 
-- **Markdown only.** Attachments, Canvas files, hidden folders and application settings do not sync.
+- **Notes plus lightweight attachments.** Markdown syncs as notes. PDF, image, audio, Canvas, CSV and office attachments up to 10 MiB sync through Obsidian; only filename and type are searchable, never binary contents. Hidden folders and application settings do not sync. Videos are excluded.
 - Mobile sync runs while Obsidian is open. Cloudflare remains available when devices sleep.
 - Use one sync system for these notes. Other services rewriting the same files can cause conflicts.
 - An empty new device downloads notes; it never requests deletion of the remote vault.
 - Deletions made while this plugin is closed are not observed and are restored from the cloud vault. Delete again with the plugin active to propagate them.
 - Search is eventually consistent. `get_note` reads the current source; `sync_status` reports indexed coverage.
-- Protective limits are 5,000 notes and 256 KiB per note. These are limits, not performance guarantees. Provider quotas still apply.
+- Notes are limited to 256 KiB each. The R2 Durable Object engine has no fixed 5,000-note cap; legacy R2 manifest and GitHub deployments keep that protective limit. Cloudflare provider quotas still apply, especially during first import and indexing.
 - Embeddings use the English `@cf/baai/bge-small-en-v1.5` model, 384 dimensions. Unicode is preserved; lexical search also supports it.
 
 ## Build and verify

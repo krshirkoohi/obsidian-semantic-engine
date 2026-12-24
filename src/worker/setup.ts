@@ -12,6 +12,7 @@ import {
   isPlaceholderSecret,
   sanitiseImportFilename,
   UPSTREAM_REPO,
+  validateImportFile,
 } from '../shared-updates';
 import { escapeHtml, rateLimit, secretMatches } from './auth';
 import { requestSync } from './mcp';
@@ -134,7 +135,7 @@ export async function buildSafeDiagnostics(env: Env): Promise<Record<string, unk
     const vault = openVault(env);
     const listed = await vault.list();
     r2NoteCount = listed.notes.length;
-    if (vault instanceof R2Vault) {
+    if ('listAttachments' in vault && typeof vault.listAttachments === 'function') {
       const att = await vault.listAttachments();
       attachmentCount = att.attachments.length;
       attachmentBytes = att.total_bytes;
@@ -161,7 +162,8 @@ export async function buildSafeDiagnostics(env: Env): Promise<Record<string, unk
     has_last_error: !!status.last_error,
     index_error_count: status.errors?.length ?? 0,
     error_categories: errorCategories,
-    free_tier_note_limit: 5000,
+    vault_engine: env.STORAGE_BACKEND === 'r2' && env.VAULT_ENGINE === 'do' && env.VAULT ? 'durable-object' : env.STORAGE_BACKEND || 'github',
+    fixed_note_limit: env.STORAGE_BACKEND === 'r2' && env.VAULT_ENGINE === 'do' && env.VAULT ? null : 5000,
     privacy_notice: 'Diagnostic summary only. Contains zero note content, titles, paths or secrets.',
   };
 }
@@ -234,7 +236,7 @@ function renderLayout(title: string, body: string): Response {
   });
 }
 
-function renderFirstRunPage(origin: string): Response {
+function renderFirstRunPage(origin: string, vaultName = 'My Vault', durableObjectEngine = false): Response {
   const suggestedPassword = randomHex(20);
   const body = `
 <h1>Welcome to Obsidian Semantic Engine</h1>
@@ -249,14 +251,23 @@ function renderFirstRunPage(origin: string): Response {
   <p>Choose a vault name and save your Owner Password. You will use this password once to connect ChatGPT and whenever you return to this setup page.</p>
   <form method="post" action="/setup/seal">
     <label>Vault name
-      <input type="text" name="vault_name" value="My Vault" required maxlength="80">
+      <input type="text" name="vault_name" value="${escapeHtml(vaultName || 'My Vault')}" required maxlength="80">
     </label>
     <label>Owner Password (at least 32 characters — save this in your password manager)
-      <input type="text" name="owner_password" value="${escapeHtml(suggestedPassword)}" required minlength="32" maxlength="128">
+      <input type="password" id="ownerPassword" name="owner_password" value="${escapeHtml(suggestedPassword)}" required minlength="32" maxlength="128" autocomplete="new-password">
     </label>
+    <button class="secondary" type="button" id="toggleOwnerPassword">Show password</button>
+    <script>
+      document.getElementById('toggleOwnerPassword').onclick = () => {
+        const input = document.getElementById('ownerPassword');
+        const showing = input.type === 'text';
+        input.type = showing ? 'password' : 'text';
+        document.getElementById('toggleOwnerPassword').textContent = showing ? 'Show password' : 'Hide password';
+      };
+    </script>
     <p class="muted">Server address locked to: <code>${escapeHtml(origin)}</code></p>
     <div class="warn">
-      <strong>Cloudflare Free Tier defaults:</strong> Read-only ChatGPT access, 15-minute background catch-up schedule, and a 5,000-note safety limit keep a personal vault inside Cloudflare's free tier.
+      <strong>Cloudflare Free Tier defaults:</strong> Read-only ChatGPT access and a 15-minute background catch-up schedule help keep a personal vault inside Cloudflare's free tier. ${durableObjectEngine ? 'This deployment uses cursor delta sync with no fixed 5,000-note cap; Cloudflare provider quotas still apply.' : 'This legacy deployment keeps a 5,000-note safety limit.'}
     </div>
     <button type="submit">Seal &amp; Activate Private Vault</button>
   </form>
@@ -423,12 +434,22 @@ document.getElementById('importBtn').onclick = async () => {
   if (!input.files || !input.files.length) { out.style.display = 'block'; out.textContent = 'Select at least one .md, .html or .txt file first.'; return; }
   out.style.display = 'block'; out.textContent = 'Importing ' + input.files.length + ' file(s)...';
   const batch = [];
+  const skippedLocally = [];
   for (const f of Array.from(input.files).slice(0, 50)) {
-    const ext = (f.name.split('.').pop() || 'md').toLowerCase();
-    const format = ext === 'html' || ext === 'htm' ? 'html' : ext === 'txt' ? 'txt' : 'md';
+    const ext = (f.name.split('.').pop() || '').toLowerCase();
+    const format = ext === 'html' || ext === 'htm' ? 'html' : ext === 'txt' ? 'txt' : ext === 'md' || ext === 'markdown' ? 'md' : null;
+    if (!format) {
+      skippedLocally.push({ filename: f.name, reason: 'Only .md, .txt and .html note exports can be imported here. Sync PDFs and images through Obsidian attachments instead.' });
+      continue;
+    }
     batch.push({ filename: f.name, content: await f.text(), format, folder });
   }
+  if (!batch.length) {
+    out.textContent = JSON.stringify({ imported_count: 0, imported: [], skipped: skippedLocally }, null, 2);
+    return;
+  }
   const r = await postJson('/setup/import', { files: batch });
+  if (skippedLocally.length && r.data && Array.isArray(r.data.skipped)) r.data.skipped.push(...skippedLocally);
   out.textContent = JSON.stringify(r.data, null, 2);
 };
 
@@ -491,7 +512,7 @@ export async function handleSetupRoute(
   // Unconfigured one-click deploy: only allow /setup and /setup/seal.
   if (!runtime.configured) {
     if (path === '/setup' && request.method === 'GET') {
-      return renderFirstRunPage(url.origin);
+      return renderFirstRunPage(url.origin, runtime.env.VAULT_NAME || 'My Vault', runtime.env.STORAGE_BACKEND === 'r2' && runtime.env.VAULT_ENGINE === 'do' && Boolean(runtime.env.VAULT));
     }
     if (path === '/setup/seal' && request.method === 'POST') {
       assertSameOriginPost(request, url.origin);
@@ -615,9 +636,14 @@ export async function handleSetupRoute(
     const skipped: { filename: string; reason: string }[] = [];
 
     for (const item of body.files) {
+      const validation = validateImportFile(item.filename, item.content, item.format);
+      if (!validation.ok) {
+        skipped.push({ filename: item.filename, reason: validation.reason });
+        continue;
+      }
       const targetPath = sanitiseImportFilename(item.filename, item.folder);
       const baseTitle = targetPath.split('/').pop()!.replace(/\.md$/i, '');
-      const markdown = item.format === 'html' ? htmlToMarkdown(item.content, baseTitle) : item.content;
+      const markdown = validation.format === 'html' ? htmlToMarkdown(item.content, baseTitle) : item.content;
       if (new TextEncoder().encode(markdown).length > MAX_NOTE_BYTES) {
         skipped.push({ filename: item.filename, reason: 'Exceeds 256 KiB limit; keep locally or split.' });
         continue;
