@@ -28,7 +28,10 @@ export default class SemanticEnginePlugin extends Plugin {
   private rerun = false;
   private statusEl!: HTMLElement;
   private timer: number | undefined;
+  private checkpointTimer: number | undefined;
+  private attCheckpointTimer: number | undefined;
   private intervalId: number | undefined;
+  private stateReady: Promise<void> = Promise.resolve();
   private suppress = new Set<string>();
   private excluded: string[] = [];
 
@@ -86,6 +89,28 @@ export default class SemanticEnginePlugin extends Plugin {
   async checkpoint() { await savePersistedState(this.stateKey() + ':state', this.state, this.legacyStore()); }
   async checkpointAttachments() { await savePersistedState(this.stateKey() + ':attachments', this.attachmentState, this.legacyStore()); }
 
+  private scheduleCheckpoint() {
+    if (this.checkpointTimer) window.clearTimeout(this.checkpointTimer);
+    this.checkpointTimer = window.setTimeout(() => {
+      this.checkpointTimer = undefined;
+      void this.checkpoint();
+    }, 500);
+  }
+
+  private scheduleAttachmentCheckpoint() {
+    if (this.attCheckpointTimer) window.clearTimeout(this.attCheckpointTimer);
+    this.attCheckpointTimer = window.setTimeout(() => {
+      this.attCheckpointTimer = undefined;
+      void this.checkpointAttachments();
+    }, 500);
+  }
+
+  private markDirty(path: string) {
+    this.state.dirty ??= [];
+    if (!this.state.dirty.includes(path)) this.state.dirty.push(path);
+    this.scheduleCheckpoint();
+  }
+
   private resetInterval() {
     if (this.intervalId) window.clearInterval(this.intervalId);
     const ms = Math.max(30, Math.min(600, this.settings.intervalSeconds || 60)) * 1000;
@@ -95,7 +120,8 @@ export default class SemanticEnginePlugin extends Plugin {
   async onload() {
     this.settings = { ...defaults, ...await this.loadData() };
     this.loadDevice();
-    await this.loadDeviceAsync();
+    // Never block Obsidian startup (especially iOS WKWebView) on IndexedDB open.
+    this.stateReady = this.loadDeviceAsync().catch(() => {});
     this.statusEl = this.addStatusBarItem();
     this.statusEl.addClass('semantic-engine-status-bar');
     this.registerDomEvent(this.statusEl, 'click', () => void this.showStatus());
@@ -116,53 +142,6 @@ export default class SemanticEnginePlugin extends Plugin {
         new Notice(e instanceof Error ? e.message : 'Invalid Semantic Engine pairing link.', 7000);
       }
     });
-    this.registerEvent(this.app.vault.on('create', file => {
-      if (!this.suppress.has(file.path) && /\.md$/i.test(file.path)) {
-        this.state.dirty = [...new Set([...(this.state.dirty || []), file.path])];
-        void this.checkpoint();
-      }
-      this.schedule();
-    }));
-    this.registerEvent(this.app.vault.on('modify', file => {
-      if (!this.suppress.has(file.path) && /\.md$/i.test(file.path)) {
-        this.state.dirty = [...new Set([...(this.state.dirty || []), file.path])];
-        void this.checkpoint();
-      }
-      this.schedule();
-    }));
-    this.registerEvent(this.app.vault.on('delete', file => {
-      if (!this.suppress.has(file.path)) {
-        const deleted = Object.keys(this.state.files).filter(p => p === file.path || p.startsWith(file.path + '/'));
-        if (deleted.length) {
-          this.state.deleted = [...new Set([...this.state.deleted, ...deleted])];
-          void this.checkpoint();
-        }
-        const deletedAtt = Object.keys(this.attachmentState.files).filter(p => p === file.path || p.startsWith(file.path + '/'));
-        if (deletedAtt.length) {
-          this.attachmentState.deleted = [...new Set([...this.attachmentState.deleted, ...deletedAtt])];
-          void this.checkpointAttachments();
-        }
-      }
-      this.schedule();
-    }));
-    this.registerEvent(this.app.vault.on('rename', (file, old) => {
-      if (!this.suppress.has(old)) {
-        const deleted = Object.keys(this.state.files).filter(p => p === old || p.startsWith(old + '/'));
-        if (deleted.length) {
-          this.state.deleted = [...new Set([...this.state.deleted, ...deleted])];
-          if (/\.md$/i.test(file.path) && this.state.files[old]) {
-            this.state.pendingRenames = { ...(this.state.pendingRenames || {}), [file.path]: old };
-          }
-          void this.checkpoint();
-        }
-        const deletedAtt = Object.keys(this.attachmentState.files).filter(p => p === old || p.startsWith(old + '/'));
-        if (deletedAtt.length) {
-          this.attachmentState.deleted = [...new Set([...this.attachmentState.deleted, ...deletedAtt])];
-          void this.checkpointAttachments();
-        }
-      }
-      this.schedule();
-    }));
     this.resetInterval();
     this.registerDomEvent(document, 'visibilitychange', () => { if (document.visibilityState === 'visible') this.schedule(); });
     this.registerDomEvent(window, 'online', () => this.schedule());
@@ -172,11 +151,63 @@ export default class SemanticEnginePlugin extends Plugin {
         e.returnValue = '';
       }
     });
-    this.app.workspace.onLayoutReady(() => this.schedule());
+    // Register vault file events only after layout is ready so Obsidian's initial
+    // file-indexing `create` storm (thousands of events on mobile) never triggers
+    // dirty-marking or IndexedDB writes during vault open.
+    this.app.workspace.onLayoutReady(() => {
+      this.registerEvent(this.app.vault.on('create', file => {
+        if (!this.suppress.has(file.path) && /\.md$/i.test(file.path)) {
+          this.markDirty(file.path);
+        }
+        this.schedule();
+      }));
+      this.registerEvent(this.app.vault.on('modify', file => {
+        if (!this.suppress.has(file.path) && /\.md$/i.test(file.path)) {
+          this.markDirty(file.path);
+        }
+        this.schedule();
+      }));
+      this.registerEvent(this.app.vault.on('delete', file => {
+        if (!this.suppress.has(file.path)) {
+          const deleted = Object.keys(this.state.files).filter(p => p === file.path || p.startsWith(file.path + '/'));
+          if (deleted.length) {
+            this.state.deleted = [...new Set([...this.state.deleted, ...deleted])];
+            this.scheduleCheckpoint();
+          }
+          const deletedAtt = Object.keys(this.attachmentState.files).filter(p => p === file.path || p.startsWith(file.path + '/'));
+          if (deletedAtt.length) {
+            this.attachmentState.deleted = [...new Set([...this.attachmentState.deleted, ...deletedAtt])];
+            this.scheduleAttachmentCheckpoint();
+          }
+        }
+        this.schedule();
+      }));
+      this.registerEvent(this.app.vault.on('rename', (file, old) => {
+        if (!this.suppress.has(old)) {
+          const deleted = Object.keys(this.state.files).filter(p => p === old || p.startsWith(old + '/'));
+          if (deleted.length) {
+            this.state.deleted = [...new Set([...this.state.deleted, ...deleted])];
+            if (/\.md$/i.test(file.path) && this.state.files[old]) {
+              this.state.pendingRenames = { ...(this.state.pendingRenames || {}), [file.path]: old };
+            }
+            this.scheduleCheckpoint();
+          }
+          const deletedAtt = Object.keys(this.attachmentState.files).filter(p => p === old || p.startsWith(old + '/'));
+          if (deletedAtt.length) {
+            this.attachmentState.deleted = [...new Set([...this.attachmentState.deleted, ...deletedAtt])];
+            this.scheduleAttachmentCheckpoint();
+          }
+        }
+        this.schedule();
+      }));
+      this.schedule();
+    });
   }
 
   onunload() {
     if (this.timer) window.clearTimeout(this.timer);
+    if (this.checkpointTimer) { window.clearTimeout(this.checkpointTimer); void this.checkpoint(); }
+    if (this.attCheckpointTimer) { window.clearTimeout(this.attCheckpointTimer); void this.checkpointAttachments(); }
     if (this.intervalId) window.clearInterval(this.intervalId);
   }
 
@@ -202,6 +233,7 @@ export default class SemanticEnginePlugin extends Plugin {
     this.settings.server = next;
     this.settings.enabled = false;
     this.loadDevice();
+    this.stateReady = this.loadDeviceAsync().catch(() => {});
     await this.saveSettings();
   }
 
@@ -480,6 +512,7 @@ export default class SemanticEnginePlugin extends Plugin {
   }
 
   async sync(notify = false) {
+    await this.stateReady;
     if (this.busy) { this.rerun = true; return; }
     if (!this.settings.enabled) {
       if (notify) new Notice('Enable sync in Semantic Engine settings after reviewing the server and exclusions.');

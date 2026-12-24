@@ -2,6 +2,11 @@
 
 Plain-English summary of each release.
 
+## 0.4.1
+
+- **iOS / mobile startup crash fix:** Defer vault file-event registration (`create`, `modify`, `delete`, `rename`) until after `workspace.onLayoutReady` so Obsidian's startup file-indexing scan no longer floods IndexedDB with thousands of concurrent state writes on mobile.
+- **Non-blocking startup & IndexedDB hardening:** Load IndexedDB state asynchronously without blocking `onload()`, debounce event-triggered checkpoints (500 ms), reuse a single IndexedDB connection, and add `onblocked` and timeout fallbacks for iOS WKWebView.
+
 ## 0.4.0
 
 - **Scalable cursor-based delta sync (`VaultCoordinator` SQLite DO):** Replaced the monolithic R2 manifest and 5,000-note cap with a per-vault SQLite Durable Object, ordered change journal, Free-Tier-bounded delta pull/push (max 20 ops/batch), consistent snapshot recovery (`410 Gone`), and tenant-scoped keys.
