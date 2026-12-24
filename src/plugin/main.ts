@@ -1,6 +1,6 @@
 import { Notice, Plugin, PluginSettingTab, Setting, TFile, requestUrl, normalizePath, Modal } from 'obsidian';
 import { APP_VERSION, CONFLICT_FOLDER, digest, endpoint, included, includedAttachment, HttpError, type NoteContent, type RemoteAttachment, type RemoteNote } from '../shared';
-import { conflictSourcePath, emptyState, syncVault, deliveryReceipt, type Delivery, type LocalVault, type RemoteVault, type SyncState } from './sync';
+import { conflictSourcePath, emptyState, syncVault, deliveryReceipt, type Delivery, type LocalVault, type RemoteVault, type SyncProgress, type SyncState } from './sync';
 import { attachmentConflictPath, emptyAttachmentState, syncAttachments, type AttachmentSyncState, type LocalBinaryVault, type RemoteBinaryVault } from './attachments';
 import { applyPluginUpdate, checkLatestPluginRelease, type UpdateCheckResult } from './updater';
 
@@ -19,6 +19,7 @@ export default class SemanticEnginePlugin extends Plugin {
   attachmentState: AttachmentSyncState = emptyAttachmentState();
   token = '';
   busy = false;
+  syncProgress: SyncProgress | null = null;
   status = 'Not connected';
   lastSyncAt: string | null = null;
   lastError: string | null = null;
@@ -120,6 +121,12 @@ export default class SemanticEnginePlugin extends Plugin {
     this.resetInterval();
     this.registerDomEvent(document, 'visibilitychange', () => { if (document.visibilityState === 'visible') this.schedule(); });
     this.registerDomEvent(window, 'online', () => this.schedule());
+    this.registerDomEvent(window, 'beforeunload', e => {
+      if (this.busy) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    });
     this.app.workspace.onLayoutReady(() => this.schedule());
   }
 
@@ -390,12 +397,34 @@ export default class SemanticEnginePlugin extends Plugin {
       return;
     }
     this.busy = true;
-    this.setStatus('Syncing');
+    this.syncProgress = null;
+    this.setStatus('Syncing (keep Obsidian open)');
+    let progressNotice: Notice | null = null;
+    let lastNoticeAt = 0;
     try {
       const config = await this.api<{ excluded_prefixes?: string[]; delivery_receipts?: boolean; attachments?: boolean }>('/api/config');
       if (!Array.isArray(config.excluded_prefixes)) throw new HttpError(502, 'Unexpected configuration response (check Wi-Fi sign-in). Your notes remain safe on this device.');
       this.excluded = config.excluded_prefixes;
-      const result = await syncVault(this.local(), this.remote(), this.state, () => this.checkpoint(), this.excluded);
+      const result = await syncVault(
+        this.local(),
+        this.remote(),
+        this.state,
+        () => this.checkpoint(),
+        this.excluded,
+        progress => {
+          this.syncProgress = progress;
+          const moved = progress.pushed + progress.pulled + progress.deleted;
+          const now = Date.now();
+          if (now - lastNoticeAt < 400 && moved > 1) return;
+          lastNoticeAt = now;
+          this.setStatus(`Syncing ${progress.done}/${progress.total} (do not quit)`);
+          if (moved >= 3) {
+            const msg = `Semantic Engine: Syncing (${progress.pushed} up, ${progress.pulled} down, ${progress.done}/${progress.total})… Please do not quit Obsidian until sync finishes.`;
+            if (!progressNotice) progressNotice = new Notice(msg, 0);
+            else progressNotice.setMessage?.(msg);
+          }
+        }
+      );
       let attPushed = 0, attPulled = 0, attDeleted = 0;
       if (config.attachments) {
         const attRes = await syncAttachments(this.localBinary(), this.remoteBinary(), this.attachmentState, () => this.checkpointAttachments(), this.excluded);
@@ -427,7 +456,9 @@ export default class SemanticEnginePlugin extends Plugin {
       this.setStatus('Offline or needs attention');
       if (notify) new Notice(this.lastError);
     } finally {
+      (progressNotice as Notice | null)?.hide?.();
       this.busy = false;
+      this.syncProgress = null;
       if (this.rerun) { this.rerun = false; this.schedule(); }
     }
   }
@@ -565,6 +596,15 @@ class StatusModal extends Modal {
 
     const summary = contentEl.createDiv({ cls: 'semantic-engine-card' });
     summary.createEl('p', { text: `Status: ${this.plugin.status}`, cls: 'semantic-engine-strong' });
+    if (this.plugin.busy) {
+      const p = this.plugin.syncProgress;
+      summary.createEl('p', {
+        text: p
+          ? `Sync in progress (${p.done}/${p.total} checked, ${p.pushed} uploaded, ${p.pulled} downloaded). Keep Obsidian open until finished.`
+          : 'Sync in progress. Keep Obsidian open until finished.',
+        cls: 'semantic-engine-error',
+      });
+    }
     if (this.plugin.lastSyncAt) summary.createEl('p', { text: `Last sync: ${this.plugin.lastSyncAt}`, cls: 'semantic-engine-muted' });
     if (this.plugin.lastError) summary.createEl('p', { text: `Last error: ${this.plugin.lastError}`, cls: 'semantic-engine-error' });
     summary.createEl('p', { text: `Plugin v${APP_VERSION} · Device ${this.plugin.deviceId().slice(0, 8)}`, cls: 'semantic-engine-muted' });

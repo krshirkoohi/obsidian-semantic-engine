@@ -27,14 +27,34 @@ export function isConflictError(e: unknown): boolean {
   return /already exists|256 KiB|not allowed|excluded/i.test(msg);
 }
 
-export async function syncVault(local:LocalVault, remote:RemoteVault, state:SyncState, checkpoint:()=>Promise<void>, excluded:string[] = []) {
+export interface SyncProgress {
+  done: number;
+  total: number;
+  pushed: number;
+  pulled: number;
+  deleted: number;
+  currentPath: string;
+}
+
+export async function syncVault(
+  local:LocalVault,
+  remote:RemoteVault,
+  state:SyncState,
+  checkpoint:()=>Promise<void>,
+  excluded:string[] = [],
+  onProgress?: (progress: SyncProgress) => void
+) {
   const remoteNotes=(await remote.list()).filter(n=>included(n.path,excluded));
   const remoteMap=new Map(remoteNotes.map(n=>[n.path,n]));
   const paths=new Set([...(await local.paths()).filter(p=>included(p,excluded)),...remoteMap.keys(),...Object.keys(state.files).filter(p=>included(p,excluded))]);
+  const sortedPaths=[...paths].sort();
+  const total=sortedPaths.length;
   const deletions:{path:string;sha:string}[]=[];
-  let pulled=0,pushed=0,deleted=0,blockDeletes=false;
+  let pulled=0,pushed=0,deleted=0,done=0,blockDeletes=false;
   const failures:string[]=[], transient:string[]=[];
-  for (const path of [...paths].sort()) {
+  const report=(currentPath:string)=>onProgress?.({done,total,pushed,pulled,deleted,currentPath});
+  for (const path of sortedPaths) {
+    done++;
     try {
       const text=await local.read(path), r=remoteMap.get(path), base=state.files[path];
       const hash=text===null?null:await digest(text);
@@ -52,7 +72,7 @@ export async function syncVault(local:LocalVault, remote:RemoteVault, state:Sync
         }
         const fresh=await remote.read(path);
         await local.replace(path,fresh.content,null);
-        state.files[path]={sha:fresh.sha,hash:await digest(fresh.content)};delete state.conflicts[path];pulled++;await checkpoint();continue;
+        state.files[path]={sha:fresh.sha,hash:await digest(fresh.content)};delete state.conflicts[path];pulled++;await checkpoint();report(path);continue;
       }
       if(text!==null&&!r) {
         if(base) {
@@ -75,17 +95,17 @@ export async function syncVault(local:LocalVault, remote:RemoteVault, state:Sync
           }
         }
         const written=await remote.write(path,text,null);
-        state.files[path]={sha:written.sha,hash:hash!};delete state.conflicts[path];pushed++;await checkpoint();continue;
+        state.files[path]={sha:written.sha,hash:hash!};delete state.conflicts[path];pushed++;await checkpoint();report(path);continue;
       }
       if(text!==null&&r) {
         if(base&&r.sha===base.sha) {
-          if(hash!==base.hash) {const written=await remote.write(path,text,base.sha);state.files[path]={sha:written.sha,hash:hash!};pushed++;}
+          if(hash!==base.hash) {const written=await remote.write(path,text,base.sha);state.files[path]={sha:written.sha,hash:hash!};pushed++;report(path);}
           delete state.conflicts[path];await checkpoint();continue;
         }
         const fresh=await remote.read(path), remoteHash=await digest(fresh.content);
         if(hash===remoteHash) {state.files[path]={sha:fresh.sha,hash:remoteHash};delete state.conflicts[path];await checkpoint();continue;}
         if(base&&hash===base.hash) {
-          await local.replace(path,fresh.content,text);state.files[path]={sha:fresh.sha,hash:remoteHash};delete state.conflicts[path];pulled++;await checkpoint();continue;
+          await local.replace(path,fresh.content,text);state.files[path]={sha:fresh.sha,hash:remoteHash};delete state.conflicts[path];pulled++;await checkpoint();report(path);continue;
         }
         await local.conflict(path,fresh.content,fresh.sha);
         state.conflicts[path]='Both copies differ. Your note is unchanged; the cloud copy is in Semantic Engine Conflicts.';failures.push(path);await checkpoint();
