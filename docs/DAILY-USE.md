@@ -30,6 +30,8 @@ When two devices change the same note offline, your local note stays untouched a
 
 ## 5. Good things to know (limits)
 
-- **Markdown notes only:** Attachments (images, PDFs, audio), Canvas files and anything in your `Private` or `Templates` folders stay local and are never sent to AI tools.
+- **Lightweight attachments sync across devices (up to 10 MB per file):** Photos, receipts, PDFs, short voice notes and Canvas files are stored in your private R2 vault and sync between Mac and iPhone. Only their filename and file type (for example *"Boiler receipt (PDF)"*) are indexed for search; their binary contents are never read or sent to AI.
+- **Keep videos and large archives out of your vault:** Video files are intentionally excluded so your vault stays fast and comfortably inside Cloudflare's free 10 GB tier. Keep videos and large media libraries in Apple Photos or cloud drive instead.
+- **Excluded folders stay local:** Anything inside `Private`, `Templates`, `.obsidian` or `Semantic Engine Conflicts` stays strictly on your device.
 - **Note size:** Keep individual Markdown notes under 256 KiB (roughly 40,000 words).
 - **Frontmatter properties:** If you use `---` properties at the top of a note and include a colon inside a title (for example `title: Monday: Actions`), wrap the value in quotes (`title: "Monday: Actions"`) so Obsidian and cloud search can index it cleanly.

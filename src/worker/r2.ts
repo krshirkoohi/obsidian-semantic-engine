@@ -1,9 +1,10 @@
-import { HttpError, included, notePath, validateMarkdown, digest, type RemoteNote } from '../shared';
+import { attachmentMeta, attachmentPath, digest, digestBytes, HttpError, included, includedAttachment, MAX_ATTACHMENT_BYTES, notePath, validateMarkdown, type RemoteAttachment, type RemoteNote } from '../shared';
 import type { Env } from './types';
 
 type Head = { sha: string; size: number; deleted: boolean };
+type AttachmentHead = { sha: string; size: number; mime: string; deleted: boolean; at: string };
 type Operation = { id: string; path: string; sha: string; commit: string; deleted: boolean; fingerprint: string; at: string };
-type Manifest = { commit: string; heads: Record<string, Head>; operations?: Record<string, Operation> };
+type Manifest = { commit: string; heads: Record<string, Head>; attachments?: Record<string, AttachmentHead>; operations?: Record<string, Operation> };
 export type Delivery = { id: string; path: string; sha: string; deleted: boolean };
 export type OperationInput = { id: string; path: string; kind: 'write' | 'append' | 'delete' | 'restore'; expected: string | null; content?: string; revision?: string };
 const validId = (id: string) => /^[a-zA-Z0-9_-]{16,100}$/.test(id);
@@ -230,5 +231,98 @@ export class R2Vault {
       sha = revision.previous;
     }
     throw new HttpError(404, 'Revision is not among the 100 most recent committed versions of this note.');
+  }
+
+  allowedAttachment(path: string) {
+    attachmentPath(path);
+    if (!includedAttachment(path, this.excluded)) throw new HttpError(403, 'This attachment path is excluded from the vault.');
+    return path;
+  }
+
+  async listAttachments(): Promise<{ commit: string; attachments: RemoteAttachment[]; total_bytes: number }> {
+    const { manifest } = await this.snapshot();
+    const attachments: RemoteAttachment[] = [];
+    let total_bytes = 0;
+    for (const [path, head] of Object.entries(manifest.attachments || {})) {
+      if (head.deleted || !includedAttachment(path, this.excluded)) continue;
+      const meta = attachmentMeta(path);
+      if (!meta) continue;
+      attachments.push({ path, sha: head.sha, size: head.size, type: meta.type, mime: head.mime || meta.mime });
+      total_bytes += head.size;
+    }
+    return { commit: manifest.commit, attachments, total_bytes };
+  }
+
+  async readAttachment(path: string): Promise<{ path: string; sha: string; size: number; mime: string; bytes: ArrayBuffer }> {
+    this.allowedAttachment(path);
+    const { manifest } = await this.snapshot();
+    const head = manifest.attachments?.[path];
+    if (!head || head.deleted) throw new HttpError(404, 'Attachment not found.');
+    const obj = await this.bucket.get('vault/attachments/' + head.sha);
+    if (!obj) throw new HttpError(503, 'Missing R2 attachment blob. Restore from backup.');
+    const bytes = await obj.arrayBuffer();
+    if ((await digestBytes(bytes)) !== head.sha) throw new HttpError(503, 'R2 attachment failed integrity check.');
+    return { path, sha: head.sha, size: bytes.byteLength, mime: head.mime, bytes };
+  }
+
+  async writeAttachment(path: string, bytes: Uint8Array, mime: string | null, expectedSha: string | null): Promise<RemoteAttachment & { commit: string }> {
+    this.allowedAttachment(path);
+    if (bytes.byteLength > MAX_ATTACHMENT_BYTES) {
+      throw new HttpError(413, 'Attachments must be at most 10 MiB. Keep large videos or archives outside the vault.');
+    }
+    if (expectedSha !== null && !validSha(expectedSha)) throw new HttpError(400, 'A valid expected attachment revision is required.');
+    const meta = attachmentMeta(path)!;
+    const contentType = mime?.split(';')[0].trim() || meta.mime;
+    const sha = await digestBytes(bytes);
+    const at = new Date().toISOString();
+    let blobPut = false;
+
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const { manifest, etag } = await this.snapshot();
+      const head = manifest.attachments?.[path];
+      if ((head && !head.deleted ? head.sha : null) !== expectedSha) {
+        throw new HttpError(409, 'The attachment changed on another device. Refresh before updating.');
+      }
+      if (Object.entries(manifest.attachments || {}).some(([p, h]) => !h.deleted && p !== path && p.toLowerCase() === path.toLowerCase())) {
+        throw new HttpError(409, 'An attachment with this filename already exists (ignoring case).');
+      }
+      if (!blobPut) {
+        await this.bucket.put('vault/attachments/' + sha, bytes, {
+          onlyIf: new Headers({ 'If-None-Match': '*' }),
+          httpMetadata: { contentType },
+        });
+        blobPut = true;
+      }
+      manifest.attachments ??= {};
+      manifest.attachments[path] = { sha, size: bytes.byteLength, mime: contentType, deleted: false, at };
+      manifest.commit = await digest(JSON.stringify({ heads: manifest.heads, attachments: manifest.attachments }));
+      const result = await this.bucket.put(MANIFEST, JSON.stringify(manifest), {
+        onlyIf: new Headers(etag ? { 'If-Match': etag } : { 'If-None-Match': '*' }),
+      });
+      if (result) {
+        return { path, sha, size: bytes.byteLength, type: meta.type, mime: contentType, commit: manifest.commit };
+      }
+    }
+    throw new HttpError(409, 'Another vault edit was committed concurrently. Refresh and retry.');
+  }
+
+  async removeAttachment(path: string, expectedSha: string): Promise<{ path: string; deleted: true; commit: string }> {
+    this.allowedAttachment(path);
+    if (!validSha(expectedSha)) throw new HttpError(400, 'A valid expected attachment revision is required.');
+    const at = new Date().toISOString();
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const { manifest, etag } = await this.snapshot();
+      const head = manifest.attachments?.[path];
+      if (!head || head.deleted || head.sha !== expectedSha) {
+        throw new HttpError(409, 'The attachment changed on another device. Refresh before deleting.');
+      }
+      manifest.attachments![path] = { ...head, deleted: true, at };
+      manifest.commit = await digest(JSON.stringify({ heads: manifest.heads, attachments: manifest.attachments }));
+      const result = await this.bucket.put(MANIFEST, JSON.stringify(manifest), {
+        onlyIf: new Headers(etag ? { 'If-Match': etag } : { 'If-None-Match': '*' }),
+      });
+      if (result) return { path, deleted: true, commit: manifest.commit };
+    }
+    throw new HttpError(409, 'Another vault edit was committed concurrently. Refresh and retry.');
   }
 }

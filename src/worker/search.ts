@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { validDate } from './markdown';
 import { embed, mirrorStatus } from './mirror';
 import type { Env, ChunkRow, NoteRow } from './types';
-import { included } from '../shared';
+import { included, includedAttachment } from '../shared';
 import { openVault } from './vault';
 const day = z.string().refine(v => !!validDate(v), 'Use a real YYYY-MM-DD date.');
 export const searchSchema = z.object({
@@ -39,7 +39,7 @@ export async function searchNotes(env: Env, input: SearchInput) {
   const wantedTag=args.tag?.replace(/^#/, '').toLowerCase();
   for (const row of rows) {
     const id=row.id,score=scores.get(id)!;
-    if (!included(row.path,excluded)) continue;
+    if (!included(row.path,excluded) && !includedAttachment(row.path,excluded)) continue;
     const tags = JSON.parse(row.tags) as string[];
     const tagMatch = !wantedTag || tags.some(t => { const low = t.toLowerCase(); return low === wantedTag || low.startsWith(wantedTag + '/'); });
     if (!tagMatch || (args.path_prefix && !row.path.startsWith(args.path_prefix)) || (args.date_from && (!row.date || row.date < args.date_from)) || (args.date_to && (!row.date || row.date > args.date_to))) continue;

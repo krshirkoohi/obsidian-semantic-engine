@@ -1,6 +1,6 @@
 import { OAuthProvider } from '@cloudflare/workers-oauth-provider';
 import { z } from 'zod';
-import { APP_VERSION, endpoint, HttpError, MAX_NOTE_BYTES } from '../shared';
+import { APP_VERSION, attachmentPath, endpoint, HttpError, MAX_ATTACHMENT_BYTES, MAX_NOTE_BYTES } from '../shared';
 import { authorise, rateLimit, secretMatches } from './auth';
 import { R2Vault } from './r2';
 import { openVault } from './vault';
@@ -16,9 +16,45 @@ async function routes(request: Request, env: Env, ctx: ExecutionContext): Promis
   if (path === '/' && request.method === 'GET') return new Response('Obsidian Semantic Engine. Private cloud notes, searchable through authenticated MCP at /mcp. See https://github.com/krshirkoohi/obsidian-semantic-engine for installation and privacy details.', {headers:{'Content-Type':'text/plain; charset=utf-8'}});
   if (!path.startsWith('/api/')) return new Response('Not found',{status:404});
   if (!await secretMatches(request.headers.get('Authorization')?.replace(/^Bearer /,'') || '',env.SYNC_TOKEN)) throw new HttpError(401,'A valid device sync token is required.');
-  if (path === '/api/config' && request.method === 'GET') return Response.json({backend:env.STORAGE_BACKEND || 'github',repository:env.GITHUB_REPOSITORY,branch:env.GITHUB_BRANCH,excluded_prefixes:openVault(env).excluded,vault_name:env.VAULT_NAME,delivery_receipts:env.STORAGE_BACKEND==='r2'});
+  if (path === '/api/config' && request.method === 'GET') return Response.json({backend:env.STORAGE_BACKEND || 'github',repository:env.GITHUB_REPOSITORY,branch:env.GITHUB_BRANCH,excluded_prefixes:openVault(env).excluded,vault_name:env.VAULT_NAME,delivery_receipts:env.STORAGE_BACKEND==='r2',attachments:env.STORAGE_BACKEND==='r2'});
   if (path === '/api/notes' && request.method === 'GET') return Response.json(await openVault(env).list());
   if (path === '/api/note' && request.method === 'GET') return Response.json(await openVault(env).read(url.searchParams.get('path') || ''));
+  if (path === '/api/attachments' && request.method === 'GET') {
+    const vault = openVault(env);
+    if (!(vault instanceof R2Vault)) return Response.json({ commit: '', attachments: [], total_bytes: 0 });
+    return Response.json(await vault.listAttachments());
+  }
+  if (path === '/api/attachment' && request.method === 'GET') {
+    const vault = openVault(env);
+    if (!(vault instanceof R2Vault)) throw new HttpError(400, 'Attachments require R2 storage.');
+    const item = await vault.readAttachment(url.searchParams.get('path') || '');
+    return new Response(item.bytes, {
+      headers: {
+        'Content-Type': item.mime,
+        'X-Attachment-Sha': item.sha,
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
+  }
+  if (path === '/api/attachment' && request.method === 'PUT') {
+    const vault = openVault(env);
+    if (!(vault instanceof R2Vault)) throw new HttpError(400, 'Attachments require R2 storage.');
+    const attPath = attachmentPath(url.searchParams.get('path') || '');
+    const expectedHeader = request.headers.get('X-Expected-Sha');
+    const expectedSha = expectedHeader && expectedHeader.trim() ? expectedHeader.trim() : null;
+    const buf = new Uint8Array(await request.arrayBuffer());
+    const result = await vault.writeAttachment(attPath, buf, request.headers.get('Content-Type'), expectedSha);
+    requestSync(env, ctx);
+    return Response.json(result);
+  }
+  if (path === '/api/attachment' && request.method === 'DELETE') {
+    const vault = openVault(env);
+    if (!(vault instanceof R2Vault)) throw new HttpError(400, 'Attachments require R2 storage.');
+    const body = z.object({ path: z.string().min(1).max(500), expected_sha: z.string().regex(/^[a-f0-9]{64}$/) }).parse(await request.json());
+    const result = await vault.removeAttachment(body.path, body.expected_sha);
+    requestSync(env, ctx);
+    return Response.json(result);
+  }
   if (path === '/api/deliveries' && request.method === 'GET') {
     const vault=openVault(env);
     if (!(vault instanceof R2Vault)) throw new HttpError(400,'Delivery receipts require R2.');
@@ -86,8 +122,9 @@ export default {
         if (request.headers.has('Origin') && request.headers.get('Origin') !== origin && request.headers.get('Origin') !== 'https://chatgpt.com') throw new HttpError(403, 'Origin is not allowed.');
         // Read with an explicit limit, including requests that omit Content-Length.
         if (request.body) {
+          const maxBody = url.pathname === '/api/attachment' && request.method === 'PUT' ? MAX_ATTACHMENT_BYTES : MAX_NOTE_BYTES * 2 + 8192;
           const reader = request.body.getReader(); const parts: Uint8Array[] = []; let size = 0;
-          while (true) { const { done, value } = await reader.read(); if (done) break; size += value.length; if (size > MAX_NOTE_BYTES * 2 + 8192) { await reader.cancel(); throw new HttpError(413, 'Request is too large.'); } parts.push(value); }
+          while (true) { const { done, value } = await reader.read(); if (done) break; size += value.length; if (size > maxBody) { await reader.cancel(); throw new HttpError(413, 'Request is too large.'); } parts.push(value); }
           const body = new Uint8Array(size); let pos = 0; for (const part of parts) { body.set(part, pos); pos += part.length; }
           request = new Request(request, { body });
         }

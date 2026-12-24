@@ -123,9 +123,17 @@ export async function buildSafeDiagnostics(env: Env): Promise<Record<string, unk
     errors?: { error?: string }[];
   };
   let r2NoteCount: number | null = null;
+  let attachmentCount = 0;
+  let attachmentBytes = 0;
   try {
-    const listed = await openVault(env).list();
+    const vault = openVault(env);
+    const listed = await vault.list();
     r2NoteCount = listed.notes.length;
+    if (vault instanceof R2Vault) {
+      const att = await vault.listAttachments();
+      attachmentCount = att.attachments.length;
+      attachmentBytes = att.total_bytes;
+    }
   } catch {
     r2NoteCount = null;
   }
@@ -138,6 +146,9 @@ export async function buildSafeDiagnostics(env: Env): Promise<Record<string, unk
     update_channel: env.UPDATE_CHANNEL || DEFAULT_UPDATE_CHANNEL,
     writes_enabled: env.ENABLE_CHATGPT_WRITES === 'true',
     note_count: r2NoteCount,
+    attachment_count: attachmentCount,
+    attachment_storage_mb: Number((attachmentBytes / (1024 * 1024)).toFixed(2)),
+    free_tier_r2_limit_gb: 10,
     indexed_notes: status.sync?.indexed_notes ?? 0,
     remaining_to_index: status.sync?.remaining ?? 0,
     index_complete: status.sync?.complete ?? false,

@@ -1,6 +1,7 @@
 import { Notice, Plugin, PluginSettingTab, Setting, TFile, requestUrl, normalizePath, Modal } from 'obsidian';
-import { APP_VERSION, CONFLICT_FOLDER, digest, endpoint, included, HttpError, type NoteContent, type RemoteNote } from '../shared';
+import { APP_VERSION, CONFLICT_FOLDER, digest, endpoint, included, includedAttachment, HttpError, type NoteContent, type RemoteAttachment, type RemoteNote } from '../shared';
 import { conflictSourcePath, emptyState, syncVault, deliveryReceipt, type Delivery, type LocalVault, type RemoteVault, type SyncState } from './sync';
+import { attachmentConflictPath, emptyAttachmentState, syncAttachments, type AttachmentSyncState, type LocalBinaryVault, type RemoteBinaryVault } from './attachments';
 import { applyPluginUpdate, checkLatestPluginRelease, type UpdateCheckResult } from './updater';
 
 interface Settings { server: string; enabled: boolean; intervalSeconds: number }
@@ -15,6 +16,7 @@ const defaults: Settings = { server: '', enabled: false, intervalSeconds: 60 };
 export default class SemanticEnginePlugin extends Plugin {
   settings: Settings = { ...defaults };
   state: SyncState = emptyState();
+  attachmentState: AttachmentSyncState = emptyAttachmentState();
   token = '';
   busy = false;
   status = 'Not connected';
@@ -44,9 +46,15 @@ export default class SemanticEnginePlugin extends Plugin {
       deleted: Array.isArray(raw?.deleted) ? raw.deleted : [],
       conflicts: raw?.conflicts && typeof raw.conflicts === 'object' ? raw.conflicts : {},
     };
+    const rawAtt = this.app.loadLocalStorage(this.stateKey() + ':attachments') as Partial<AttachmentSyncState> | null;
+    this.attachmentState = {
+      files: rawAtt?.files && typeof rawAtt.files === 'object' ? rawAtt.files : {},
+      deleted: Array.isArray(rawAtt?.deleted) ? rawAtt.deleted : [],
+    };
   }
 
   async checkpoint() { this.app.saveLocalStorage(this.stateKey() + ':state', this.state); }
+  async checkpointAttachments() { this.app.saveLocalStorage(this.stateKey() + ':attachments', this.attachmentState); }
 
   private resetInterval() {
     if (this.intervalId) window.clearInterval(this.intervalId);
@@ -82,16 +90,30 @@ export default class SemanticEnginePlugin extends Plugin {
     this.registerEvent(this.app.vault.on('delete', file => {
       if (!this.suppress.has(file.path)) {
         const deleted = Object.keys(this.state.files).filter(p => p === file.path || p.startsWith(file.path + '/'));
-        this.state.deleted = [...new Set([...this.state.deleted, ...deleted])];
-        void this.checkpoint();
+        if (deleted.length) {
+          this.state.deleted = [...new Set([...this.state.deleted, ...deleted])];
+          void this.checkpoint();
+        }
+        const deletedAtt = Object.keys(this.attachmentState.files).filter(p => p === file.path || p.startsWith(file.path + '/'));
+        if (deletedAtt.length) {
+          this.attachmentState.deleted = [...new Set([...this.attachmentState.deleted, ...deletedAtt])];
+          void this.checkpointAttachments();
+        }
       }
       this.schedule();
     }));
     this.registerEvent(this.app.vault.on('rename', (file, old) => {
       if (!this.suppress.has(old)) {
         const deleted = Object.keys(this.state.files).filter(p => p === old || p.startsWith(old + '/'));
-        this.state.deleted = [...new Set([...this.state.deleted, ...deleted])];
-        void this.checkpoint();
+        if (deleted.length) {
+          this.state.deleted = [...new Set([...this.state.deleted, ...deleted])];
+          void this.checkpoint();
+        }
+        const deletedAtt = Object.keys(this.attachmentState.files).filter(p => p === old || p.startsWith(old + '/'));
+        if (deletedAtt.length) {
+          this.attachmentState.deleted = [...new Set([...this.attachmentState.deleted, ...deletedAtt])];
+          void this.checkpointAttachments();
+        }
       }
       this.schedule();
     }));
@@ -200,6 +222,86 @@ export default class SemanticEnginePlugin extends Plugin {
     };
   }
 
+  private remoteBinary(): RemoteBinaryVault {
+    const base = endpoint(this.settings.server);
+    return {
+      list: async () => {
+        const res = await this.api<{ attachments?: RemoteAttachment[] }>('/api/attachments');
+        if (!Array.isArray(res.attachments)) throw new HttpError(502, 'Unexpected attachments response.');
+        return res.attachments;
+      },
+      read: async path => {
+        const res = await requestUrl({
+          url: base + '/api/attachment?path=' + encodeURIComponent(path),
+          method: 'GET',
+          headers: { Authorization: `Bearer ${this.token}` },
+          throw: false,
+        });
+        if (res.status >= 400) throw new HttpError(res.status, 'Could not download attachment.');
+        const sha = res.headers['x-attachment-sha'] || res.headers['X-Attachment-Sha'] || '';
+        return { sha, data: res.arrayBuffer };
+      },
+      write: async (path, data, mime, expectedSha) => {
+        const headers: Record<string, string> = {
+          Authorization: `Bearer ${this.token}`,
+          'Content-Type': mime,
+        };
+        if (expectedSha) headers['X-Expected-Sha'] = expectedSha;
+        const res = await requestUrl({
+          url: base + '/api/attachment?path=' + encodeURIComponent(path),
+          method: 'PUT',
+          headers,
+          body: data,
+          throw: false,
+        });
+        if (res.status >= 400) {
+          let error = 'Could not upload attachment.';
+          try { error = res.json?.error || error; } catch {}
+          throw new HttpError(res.status, error);
+        }
+        return res.json as RemoteAttachment;
+      },
+      remove: async (path, expectedSha) => {
+        await this.api('/api/attachment', 'DELETE', { path, expected_sha: expectedSha });
+      },
+    };
+  }
+
+  private localBinary(): LocalBinaryVault {
+    return {
+      paths: async () => this.app.vault.getFiles().map(f => f.path).filter(p => includedAttachment(p, this.excluded)),
+      readBinary: async path => {
+        const f = this.app.vault.getAbstractFileByPath(path);
+        return f instanceof TFile ? this.app.vault.readBinary(f) : null;
+      },
+      writeBinary: async (path, data) => {
+        this.suppress.add(path);
+        try {
+          const f = this.app.vault.getAbstractFileByPath(path);
+          if (f instanceof TFile) {
+            await this.app.vault.modifyBinary(f, data);
+          } else {
+            await this.folders(path);
+            await this.app.vault.createBinary(normalizePath(path), data);
+          }
+        } finally { this.suppress.delete(path); }
+      },
+      trash: async path => {
+        const f = this.app.vault.getAbstractFileByPath(path);
+        if (!(f instanceof TFile)) return;
+        this.suppress.add(path);
+        try { await this.app.vault.trash(f, false); } finally { this.suppress.delete(path); }
+      },
+      conflictBinary: async (path, data, sha) => {
+        const copy = attachmentConflictPath(path, sha);
+        if (!this.app.vault.getAbstractFileByPath(copy)) {
+          await this.folders(copy);
+          await this.app.vault.createBinary(normalizePath(copy), data);
+        }
+      },
+    };
+  }
+
   private async acknowledgeDeliveries() {
     const device = this.deviceId();
     const cacheKey = this.stateKey() + ':receipts';
@@ -290,11 +392,16 @@ export default class SemanticEnginePlugin extends Plugin {
     this.busy = true;
     this.setStatus('Syncing');
     try {
-      const config = await this.api<{ excluded_prefixes?: string[]; delivery_receipts?: boolean }>('/api/config');
+      const config = await this.api<{ excluded_prefixes?: string[]; delivery_receipts?: boolean; attachments?: boolean }>('/api/config');
       if (!Array.isArray(config.excluded_prefixes)) throw new HttpError(502, 'Unexpected configuration response (check Wi-Fi sign-in). Your notes remain safe on this device.');
       this.excluded = config.excluded_prefixes;
       const result = await syncVault(this.local(), this.remote(), this.state, () => this.checkpoint(), this.excluded);
-      if (result.pushed || result.deleted) await this.api('/api/sync', 'POST', {});
+      let attPushed = 0, attPulled = 0, attDeleted = 0;
+      if (config.attachments) {
+        const attRes = await syncAttachments(this.localBinary(), this.remoteBinary(), this.attachmentState, () => this.checkpointAttachments(), this.excluded);
+        attPushed = attRes.pushed; attPulled = attRes.pulled; attDeleted = attRes.deleted;
+      }
+      if (result.pushed || result.deleted || attPushed || attDeleted) await this.api('/api/sync', 'POST', {});
       let receiptPending = false;
       if (config.delivery_receipts) {
         try { receiptPending = (await this.acknowledgeDeliveries()) > 0; } catch { receiptPending = true; }
@@ -312,7 +419,8 @@ export default class SemanticEnginePlugin extends Plugin {
       );
       if (notify || result.conflicts.length) {
         const retryNote = result.transient.length ? ` ${result.transient.length} queued for retry.` : '';
-        new Notice(`Semantic Engine: ${result.pushed} uploaded, ${result.pulled} downloaded, ${result.deleted} deleted. ${result.conflicts.length} notes need attention.${retryNote}`);
+        const attNote = attPushed || attPulled || attDeleted ? ` Attachments: ${attPushed} up, ${attPulled} down.` : '';
+        new Notice(`Semantic Engine: ${result.pushed} uploaded, ${result.pulled} downloaded, ${result.deleted} deleted.${attNote} ${result.conflicts.length} notes need attention.${retryNote}`);
       }
     } catch (e) {
       this.lastError = e instanceof Error ? e.message : 'Sync failed.';

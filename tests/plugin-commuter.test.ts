@@ -96,6 +96,10 @@ function createMockObsidianDevice(name: string, initialNotes: Record<string, str
     vault: {
       getName: () => name,
       getMarkdownFiles: () => [...files.values()].map(x => x.file),
+      getFiles: () => [...files.values()].map(x => x.file),
+      readBinary: async () => new ArrayBuffer(0),
+      createBinary: async () => {},
+      modifyBinary: async () => {},
       getAbstractFileByPath: (p: string) => {
         if (files.has(p)) return files.get(p)!.file;
         if (folders.has(p)) return { path: p };
