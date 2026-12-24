@@ -1,6 +1,102 @@
 export const UPSTREAM_REPO = 'krshirkoohi/obsidian-semantic-engine';
 export const DEFAULT_UPDATE_CHANNEL = 'stable' as const;
 
+export const EMBEDDED_CHANGELOG = [
+  '- One-click Cloudflare setup with automatic resource naming and migrations.',
+  '- Built-in /setup wizard for sealing private credentials, QR pairing, Apple Notes import and ChatGPT setup.',
+  '- Lightweight R2 attachment sync (PDFs, images, audio up to 10 MiB; title/type searchable only, videos excluded).',
+  '- Live sync progress and quit protection in Obsidian.',
+  '- Verified 1-click updates with pre-update backup and automatic rollback.',
+].join('\n');
+
+const PLACEHOLDER_PATTERNS = [
+  /replace[-_ ]?with/i,
+  /placeholder/i,
+  /change[-_ ]?me/i,
+  /configure[-_ ]?before[-_ ]?deploy/i,
+  /your[-_ ]?(secret|token|password|key)/i,
+  /example/i,
+  /dummy/i,
+  /sample/i,
+  /(secret|token|password)[-_ ]?here/i,
+  /insert[-_ ]/i,
+  /\btodo\b/i,
+  /^<.+>$/,
+  /^\[.+\]$/,
+];
+
+export function isPlaceholderSecret(value: string | undefined | null): boolean {
+  if (!value || typeof value !== 'string') return true;
+  const trimmed = value.trim();
+  if (trimmed.length < 32) return true;
+  if (new Set(trimmed).size < 6) return true;
+  return PLACEHOLDER_PATTERNS.some(re => re.test(trimmed));
+}
+
+export function formatD1QuotaError(err: unknown): string | null {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  if (/\b7500\b|daily.*write.*limit|exceeded.*write.*quota|D1_ERROR.*limit/i.test(msg)) {
+    return 'Cloudflare D1 Free Tier daily write limit reached (code 7500). Wait until 00:00 UTC for the free limit to reset, or upgrade to Cloudflare Workers Paid ($5/month) in your Cloudflare dashboard, then retry.';
+  }
+  return null;
+}
+
+export function extractChangelogSummary(markdown: string): string {
+  const sections = markdown.replace(/\r\n/g, '\n').split(/^##\s+/m).slice(1);
+  if (!sections.length) return summariseChangelog(markdown);
+  const firstLines = sections[0].split('\n').slice(1).map(l => l.trim()).filter(Boolean);
+  return firstLines.length ? firstLines.slice(0, 12).join('\n') : EMBEDDED_CHANGELOG;
+}
+
+export async function fetchLatestRelease(
+  appVersion: string,
+  fetcher: typeof fetch = fetch
+): Promise<{ release: ReleaseInfo | null; source: 'github-api' | 'github-raw' | 'offline' }> {
+  const headers = { Accept: 'application/vnd.github+json', 'User-Agent': `obsidian-semantic-engine/${appVersion}` };
+  try {
+    const res = await fetcher(`https://api.github.com/repos/${UPSTREAM_REPO}/releases/latest`, { headers });
+    if (res.ok) {
+      const parsed = parseGitHubRelease(await res.json());
+      if (parsed) return { release: parsed, source: 'github-api' };
+    }
+  } catch {
+    // Fall through to raw.githubusercontent.com fallback.
+  }
+  for (const branch of ['main', 'feature/guided-installer']) {
+    try {
+      const mRes = await fetcher(`https://raw.githubusercontent.com/${UPSTREAM_REPO}/${branch}/manifest.json`, {
+        headers: { 'User-Agent': `obsidian-semantic-engine/${appVersion}` },
+      });
+      if (!mRes.ok) continue;
+      const manifest = await mRes.json() as { version?: string };
+      if (!manifest?.version) continue;
+      let changelog = EMBEDDED_CHANGELOG;
+      try {
+        const cRes = await fetcher(`https://raw.githubusercontent.com/${UPSTREAM_REPO}/${branch}/CHANGELOG.md`, {
+          headers: { 'User-Agent': `obsidian-semantic-engine/${appVersion}` },
+        });
+        if (cRes.ok) changelog = extractChangelogSummary(await cRes.text());
+      } catch {
+        // Use embedded changelog if CHANGELOG.md is unreachable.
+      }
+      return {
+        source: 'github-raw',
+        release: {
+          version: manifest.version,
+          title: `Semantic Engine ${manifest.version}`,
+          publishedAt: '',
+          url: `https://github.com/${UPSTREAM_REPO}/releases`,
+          changelog,
+          assets: [],
+        },
+      };
+    } catch {
+      // Try next branch.
+    }
+  }
+  return { release: null, source: 'offline' };
+}
+
 export interface ReleaseInfo {
   version: string;
   title: string;

@@ -37,4 +37,5 @@ Open your newly deployed URL (`https://<your-name>.<your-subdomain>.workers.dev`
 ## Part 4: Privacy boundary & Cost guardrails
 
 - **Privacy:** Zero telemetry containing note content. Maintainers have zero access by default. If you ever need help, enable **Support Mode** in `/setup` for a 60-minute, immediately revocable diagnostic bundle containing only health metrics and error categories (never note content, titles, paths or secrets).
-- **Cost guardrails:** Defaults stay inside Cloudflare's Free Tier for a personal vault (15-minute catch-up cron, read-only ChatGPT by default, 5,000-note limit, 256 KiB per note). Both `/setup` and the docs warn before enabling anything billable.
+- **Cost guardrails:** Defaults stay inside Cloudflare's Free Tier for a personal vault (15-minute catch-up cron, read-only ChatGPT by default, 5,000-note limit, 256 KiB per note, 10 MiB lightweight attachments, no videos). Both `/setup` and the docs warn before enabling anything billable.
+- **If you see D1 daily write limit (`code 7500`):** Cloudflare's Free Tier allows 100,000 D1 row writes per day across your account. If an install or large initial import hits `code 7500`, wait until `00:00 UTC` for the free limit to reset, or upgrade to **Cloudflare Workers Paid ($5/month)** in your Cloudflare dashboard and re-run deploy.

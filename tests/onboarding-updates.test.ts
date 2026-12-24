@@ -3,13 +3,13 @@ import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 import { build } from 'esbuild';
 import { mkdir, readFile } from 'node:fs/promises';
 import { digest, MAX_NOTE_BYTES } from '../src/shared';
-import { htmlToMarkdown, isNewerVersion, parseGitHubRelease, sanitiseImportFilename } from '../src/shared-updates';
+import { fetchLatestRelease, formatD1QuotaError, htmlToMarkdown, isNewerVersion, isPlaceholderSecret, parseGitHubRelease, sanitiseImportFilename } from '../src/shared-updates';
 import { applyPluginUpdate, checkLatestPluginRelease, type PluginFsAdapter } from '../src/plugin/updater';
-import { runSafeDeploy } from '../scripts/cf-deploy.mjs';
+import { deriveResourceNames, runSafeDeploy } from '../scripts/cf-deploy.mjs';
 
 const FRESH_ORIGIN = 'https://kourosh-notes.workers.dev';
 
-async function freshOneClickHarness() {
+async function freshOneClickHarness(extraBindings: Record<string, string> = {}) {
   await mkdir('dist', { recursive: true });
   await build({
     entryPoints: ['src/worker/index.ts'],
@@ -37,6 +37,7 @@ async function freshOneClickHarness() {
             EXCLUDED_PREFIXES: 'Private\nTemplates',
             ENABLE_CHATGPT_WRITES: 'false',
             UPDATE_CHANNEL: 'stable',
+            ...extraBindings,
           },
           r2Buckets: { VAULT_R2: 'kourosh-vault' },
           d1Databases: { DB: 'kourosh-db' },
@@ -302,20 +303,32 @@ describe('non-developer onboarding, Apple Notes import, privacy boundary and upd
       log: () => {},
     });
 
-    // Successful update path: backup -> vectorize -> d1 migrations -> deploy -> health check
-    const okResult = await runSafeDeploy(makeDeps(true), {
+    // Successful update path with propagation delay: 3x 502 then 200 -> succeeds without rollback!
+    let healthCalls = 0;
+    const delayedDeps = {
+      ...makeDeps(true),
+      sleep: async () => {},
+      fetchHealth: async () => {
+        healthCalls++;
+        return healthCalls < 4 ? { ok: false, status: 502 } : { ok: true, status: 200 };
+      },
+    };
+    const okResult = await runSafeDeploy(delayedDeps, {
       configPath: 'wrangler.jsonc',
       workerName: 'kourosh',
       r2Bucket: 'kourosh-vault',
       vectorizeIndex: 'kourosh-vec',
+      maxHealthAttempts: 6,
+      retryDelayMs: 0,
     });
     expect(okResult.backedUp).toBe(true);
     expect(okResult.healthOk).toBe(true);
+    expect(okResult.healthAttempts).toBe(4);
     expect(okResult.rolledBack).toBe(false);
     expect(calls.some(c => c[0] === 'd1' && c[1] === 'migrations')).toBe(true);
     expect(calls.some(c => c[0] === 'vectorize' && c[1] === 'create')).toBe(true);
 
-    // Failed health check path: automatically rolls back to previous version!
+    // Failed health check path after full timeout: automatically rolls back to previous version!
     calls.length = 0;
     await expect(
       runSafeDeploy(makeDeps(false), {
@@ -323,9 +336,117 @@ describe('non-developer onboarding, Apple Notes import, privacy boundary and upd
         workerName: 'kourosh',
         r2Bucket: 'kourosh-vault',
         vectorizeIndex: 'kourosh-vec',
+        maxHealthAttempts: 3,
+        retryDelayMs: 0,
       })
     ).rejects.toThrow(`automatically rolled back to ${prevId}`);
     expect(calls.some(c => c[0] === 'rollback' && c[1] === prevId)).toBe(true);
+
+    // D1 Free Tier code 7500 surfaces plain-English guidance.
+    const d1LimitDeps = {
+      ...makeDeps(true),
+      runWrangler: (args: string[]) => {
+        if (args[0] === 'd1') return { ok: false, stdout: '', stderr: 'D1_ERROR: daily row write limit exceeded [code: 7500]' };
+        return { ok: true, stdout: 'ok', stderr: '' };
+      },
+    };
+    await expect(
+      runSafeDeploy(d1LimitDeps, {
+        configPath: 'wrangler.jsonc',
+        workerName: 'kourosh',
+        r2Bucket: 'kourosh-vault',
+        vectorizeIndex: 'kourosh-vec',
+      })
+    ).rejects.toThrow('Workers Paid ($5/month)');
+
+    // Resource names derive cleanly from project name without manual renaming.
+    const derived = deriveResourceNames('ose-muse-test', {
+      name: 'obsidian-semantic-engine',
+      r2_buckets: [{ bucket_name: 'obsidian-semantic-engine-vault' }],
+      d1_databases: [{ database_name: 'obsidian-semantic-engine' }],
+      vectorize: [{ index_name: 'obsidian-semantic-engine' }],
+    });
+    expect(derived).toEqual({
+      workerName: 'ose-muse-test',
+      r2Bucket: 'ose-muse-test-vault',
+      d1Database: 'ose-muse-test',
+      vectorizeIndex: 'ose-muse-test',
+    });
+  });
+
+  it('rejects placeholder secrets from deploy forms, generates real random tokens, rotates tokens, updates Support Mode DOM and falls back on GitHub API rate limits', async () => {
+    const h = await freshOneClickHarness({
+      SYNC_TOKEN: 'replace-with-a-random-secret-at-least-32-characters',
+      OWNER_PASSWORD: 'replace-with-a-different-random-secret-at-least-32-characters',
+    });
+    try {
+      expect(isPlaceholderSecret('replace-with-a-random-secret-at-least-32-characters')).toBe(true);
+      expect(isPlaceholderSecret('0'.repeat(64))).toBe(true);
+      expect(formatD1QuotaError(new Error('D1 error code 7500'))).toContain('Workers Paid ($5/month)');
+
+      // Pre-filled placeholder secrets must NOT mark the Worker as configured!
+      expect(await (await h.call('/health')).json()).toMatchObject({ configured: false });
+
+      // Refuses to seal with a placeholder password.
+      const badSeal = await h.call('/setup/seal', {
+        method: 'POST',
+        headers: { Origin: FRESH_ORIGIN, 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          vault_name: 'Test',
+          owner_password: 'replace-with-a-different-random-secret-at-least-32-characters',
+        }).toString(),
+      });
+      expect(badSeal.status).toBe(400);
+
+      // Seal with real random password -> generates real 64-hex SYNC_TOKEN (never placeholder!).
+      const realPassword = 'a8f3e9d2c1b4a7f6e5d8c9b2a1f4e7d6c5b8a9f0';
+      const sealRes = await h.call('/setup/seal', {
+        method: 'POST',
+        headers: { Origin: FRESH_ORIGIN, 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ vault_name: 'Clean Vault', owner_password: realPassword }).toString(),
+        redirect: 'manual',
+      });
+      expect(sealRes.status).toBe(302);
+      const cookie = sealRes.headers.getSetCookie().map(s => s.split(';')[0]).join('; ');
+
+      const dashHtml = await (await h.call('/setup', { headers: { Cookie: cookie } })).text();
+      expect(dashHtml).not.toContain('replace-with-a-random-secret');
+      // Verify Support Mode UI updates #supportStatus live on enable/revoke without reload.
+      expect(dashHtml).toContain("st.innerHTML = '<strong>Support Mode is ACTIVE</strong>");
+      expect(dashHtml).toContain("st.innerHTML = 'Support Mode is <strong>OFF</strong> (revoked).'");
+
+      // Rotate device sync token produces a new non-placeholder 64-hex token and QR SVG.
+      const rotRes = await h.call('/setup/rotate-token', {
+        method: 'POST',
+        headers: { Origin: FRESH_ORIGIN, Cookie: cookie, 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      expect(rotRes.status).toBe(200);
+      const rotJson = await rotRes.json() as { rotated: boolean; sync_token: string; pairing_uri: string; qr_svg: string };
+      expect(rotJson.rotated).toBe(true);
+      expect(rotJson.sync_token).toMatch(/^[a-f0-9]{64}$/);
+      expect(rotJson.pairing_uri).toContain(rotJson.sync_token);
+      expect(rotJson.qr_svg).toContain('<svg');
+
+      // Release check falls back from GitHub API 403 rate limit to raw.githubusercontent.com!
+      const rawFallback = await fetchLatestRelease('0.3.1', (async (url: string | URL | Request) => {
+        const u = String(url);
+        if (u.includes('api.github.com')) return new Response('rate limit', { status: 403 });
+        if (u.endsWith('manifest.json')) return new Response(JSON.stringify({ version: '0.4.0' }), { status: 200 });
+        if (u.endsWith('CHANGELOG.md')) return new Response('# Changelog\n\n## 0.4.0\n- Fresh deploy fix\n', { status: 200 });
+        return new Response('not found', { status: 404 });
+      }) as typeof fetch);
+      expect(rawFallback.source).toBe('github-raw');
+      expect(rawFallback.release?.version).toBe('0.4.0');
+      expect(rawFallback.release?.changelog).toContain('Fresh deploy fix');
+
+      // Completely offline returns source: 'offline' cleanly.
+      const offline = await fetchLatestRelease('0.3.1', (async () => { throw new Error('offline'); }) as typeof fetch);
+      expect(offline.source).toBe('offline');
+      expect(offline.release).toBeNull();
+    } finally {
+      await h.close();
+    }
   });
 
   it('converts Apple Notes HTML and compares semantic versions accurately', () => {

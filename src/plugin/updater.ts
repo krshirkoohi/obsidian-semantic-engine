@@ -1,5 +1,5 @@
 import { APP_VERSION, digest } from '../shared';
-import { isNewerVersion, parseGitHubRelease, UPSTREAM_REPO, type ReleaseInfo } from '../shared-updates';
+import { EMBEDDED_CHANGELOG, extractChangelogSummary, isNewerVersion, parseGitHubRelease, UPSTREAM_REPO, type ReleaseInfo } from '../shared-updates';
 
 export interface PluginFsAdapter {
   exists(path: string): Promise<boolean>;
@@ -33,22 +33,46 @@ export function parseChecksums(text: string): Map<string, string> {
 }
 
 export async function checkLatestPluginRelease(fetcher: TextFetcher): Promise<UpdateCheckResult> {
-  const res = await fetcher(`https://api.github.com/repos/${UPSTREAM_REPO}/releases/latest`);
-  if (res.status !== 200) {
-    return { current: APP_VERSION, latest: null, updateAvailable: false };
-  }
-  let parsed: unknown;
   try {
-    parsed = JSON.parse(res.text);
+    const res = await fetcher(`https://api.github.com/repos/${UPSTREAM_REPO}/releases/latest`);
+    if (res.status === 200) {
+      const latest = parseGitHubRelease(JSON.parse(res.text));
+      if (latest) {
+        return {
+          current: APP_VERSION,
+          latest,
+          updateAvailable: isNewerVersion(latest.version, APP_VERSION),
+        };
+      }
+    }
   } catch {
-    return { current: APP_VERSION, latest: null, updateAvailable: false };
+    // Fall through to raw.githubusercontent.com fallback.
   }
-  const latest = parseGitHubRelease(parsed);
-  return {
-    current: APP_VERSION,
-    latest,
-    updateAvailable: latest ? isNewerVersion(latest.version, APP_VERSION) : false,
-  };
+  try {
+    const mRes = await fetcher(`https://raw.githubusercontent.com/${UPSTREAM_REPO}/main/manifest.json`);
+    if (mRes.status === 200) {
+      const manifest = JSON.parse(mRes.text) as { version?: string };
+      if (manifest?.version) {
+        let changelog = EMBEDDED_CHANGELOG;
+        try {
+          const cRes = await fetcher(`https://raw.githubusercontent.com/${UPSTREAM_REPO}/main/CHANGELOG.md`);
+          if (cRes.status === 200) changelog = extractChangelogSummary(cRes.text);
+        } catch {}
+        const latest: ReleaseInfo = {
+          version: manifest.version,
+          title: `Semantic Engine ${manifest.version}`,
+          publishedAt: '',
+          url: `https://github.com/${UPSTREAM_REPO}/releases`,
+          changelog,
+          assets: [],
+        };
+        return { current: APP_VERSION, latest, updateAvailable: isNewerVersion(latest.version, APP_VERSION) };
+      }
+    }
+  } catch {
+    // Offline fallback below.
+  }
+  return { current: APP_VERSION, latest: null, updateAvailable: false };
 }
 
 /**

@@ -14,8 +14,8 @@ describe('R2 binary attachments and metadata-only search indexing', () => {
   it('stores PDFs in R2, indexes only title and type (never binary contents), and rejects videos and excluded paths', async () => {
     const h = await harness('r2');
     try {
-      const pdfBytes = new TextEncoder().encode('%PDF-1.4\nSECRET_INTERNAL_PDF_BODY_99182\n%%EOF');
-      const putRes = await h.call('/api/attachment?path=' + encodeURIComponent('Receipts/Boiler Service Invoice.pdf'), {
+      const pdfBytes = new TextEncoder().encode('%PDF-1.4\nSECRET_PDF_BODY_7741\n%%EOF');
+      const putRes = await h.call('/api/attachment?path=' + encodeURIComponent('Receipts/Boiler Receipt.pdf'), {
         method: 'PUT',
         headers: {
           Authorization: `Bearer ${SYNC_TOKEN}`,
@@ -29,7 +29,7 @@ describe('R2 binary attachments and metadata-only search indexing', () => {
       expect(uploaded.sha).toBe(await digestBytes(pdfBytes));
 
       // Download returns exact binary bytes and matching SHA header.
-      const getRes = await h.call('/api/attachment?path=' + encodeURIComponent('Receipts/Boiler Service Invoice.pdf'), {
+      const getRes = await h.call('/api/attachment?path=' + encodeURIComponent('Receipts/Boiler Receipt.pdf'), {
         headers: { Authorization: `Bearer ${SYNC_TOKEN}` },
       });
       expect(getRes.status).toBe(200);
@@ -39,17 +39,17 @@ describe('R2 binary attachments and metadata-only search indexing', () => {
 
       // Sync mirror: title & PDF type ARE searchable, while internal PDF body is NEVER indexed!
       expect((await h.sync()).complete).toBe(true);
-      const titleSearch = await (await h.api('/api/search', 'POST', { query: 'Boiler Service Invoice PDF' })).json() as {
+      const titleSearch = await (await h.api('/api/search', 'POST', { query: 'Boiler Receipt PDF' })).json() as {
         results: { id: string; text: string; tags: string[] }[];
       };
-      expect(titleSearch.results[0]?.id).toBe('Receipts/Boiler Service Invoice.pdf');
+      expect(titleSearch.results[0]?.id).toBe('Receipts/Boiler Receipt.pdf');
       expect(titleSearch.results[0]?.text).toContain('PDF attachment');
-      expect(titleSearch.results[0]?.text).not.toContain('SECRET_INTERNAL_PDF_BODY_99182');
+      expect(titleSearch.results[0]?.text).not.toContain('SECRET_PDF_BODY_7741');
 
-      const bodySearch = await (await h.api('/api/search', 'POST', { query: 'SECRET_INTERNAL_PDF_BODY_99182' })).json() as {
+      const bodySearch = await (await h.api('/api/search', 'POST', { query: 'SECRET_PDF_BODY_7741' })).json() as {
         results: { id: string; text: string }[];
       };
-      expect(bodySearch.results.some(r => r.text.includes('SECRET_INTERNAL_PDF_BODY_99182'))).toBe(false);
+      expect(bodySearch.results.some(r => r.text.includes('SECRET_PDF_BODY_7741'))).toBe(false);
 
       // Guardrails: videos (.mp4/.mov) and excluded Private/ attachments are rejected.
       expect(attachmentMeta('Movies/Holiday.mp4')).toBeNull();
@@ -70,15 +70,15 @@ describe('R2 binary attachments and metadata-only search indexing', () => {
 
       // Deleting the attachment removes it from search too.
       const delRes = await h.api('/api/attachment', 'DELETE', {
-        path: 'Receipts/Boiler Service Invoice.pdf',
+        path: 'Receipts/Boiler Receipt.pdf',
         expected_sha: uploaded.sha,
       });
       expect(delRes.status).toBe(200);
       expect((await h.sync()).complete).toBe(true);
-      const afterDel = await (await h.api('/api/search', 'POST', { query: 'Boiler Service Invoice' })).json() as {
+      const afterDel = await (await h.api('/api/search', 'POST', { query: 'Boiler Receipt' })).json() as {
         results: { id: string }[];
       };
-      expect(afterDel.results.some(r => r.id === 'Receipts/Boiler Service Invoice.pdf')).toBe(false);
+      expect(afterDel.results.some(r => r.id === 'Receipts/Boiler Receipt.pdf')).toBe(false);
     } finally {
       await h.close();
     }

@@ -3,13 +3,15 @@ import { z } from 'zod';
 import { APP_VERSION, digest, endpoint, HttpError, MAX_NOTE_BYTES } from '../shared';
 import {
   DEFAULT_UPDATE_CHANNEL,
+  EMBEDDED_CHANGELOG,
+  fetchLatestRelease,
+  formatD1QuotaError,
   FREE_TIER_GUARDRAILS,
   htmlToMarkdown,
   isNewerVersion,
-  parseGitHubRelease,
+  isPlaceholderSecret,
   sanitiseImportFilename,
   UPSTREAM_REPO,
-  type ReleaseInfo,
 } from '../shared-updates';
 import { escapeHtml, rateLimit, secretMatches } from './auth';
 import { requestSync } from './mcp';
@@ -61,25 +63,28 @@ function isPlaceholderUrl(url: string | undefined): boolean {
  * to one-time sealed configuration stored privately in the owner's OAUTH_KV.
  */
 export async function resolveRuntimeEnv(env: Env): Promise<RuntimeConfigResult> {
-  const envConfigured =
-    !isPlaceholderUrl(env.PUBLIC_URL) &&
-    !!env.OWNER_PASSWORD &&
-    env.OWNER_PASSWORD.length >= 32 &&
-    !!env.SYNC_TOKEN &&
-    env.SYNC_TOKEN.length >= 32;
-  if (envConfigured) {
+  const envPublicOk = !isPlaceholderUrl(env.PUBLIC_URL);
+  const envOwnerOk = !isPlaceholderSecret(env.OWNER_PASSWORD);
+  const envSyncOk = !isPlaceholderSecret(env.SYNC_TOKEN);
+
+  if (envPublicOk && envOwnerOk && envSyncOk) {
     return { env, configured: true, source: 'env' };
   }
   try {
     const raw = await env.OAUTH_KV.get(SEALED_CONFIG_KEY);
     if (raw) {
       const sealed = JSON.parse(raw) as SealedConfig;
-      if (sealed.publicUrl && sealed.ownerPassword?.length >= 32 && sealed.syncToken?.length >= 32) {
+      if (
+        sealed.publicUrl &&
+        !isPlaceholderUrl(sealed.publicUrl) &&
+        !isPlaceholderSecret(sealed.ownerPassword) &&
+        !isPlaceholderSecret(sealed.syncToken)
+      ) {
         const merged: Env = {
           ...env,
-          PUBLIC_URL: isPlaceholderUrl(env.PUBLIC_URL) ? sealed.publicUrl : env.PUBLIC_URL,
-          OWNER_PASSWORD: env.OWNER_PASSWORD?.length >= 32 ? env.OWNER_PASSWORD : sealed.ownerPassword,
-          SYNC_TOKEN: env.SYNC_TOKEN?.length >= 32 ? env.SYNC_TOKEN : sealed.syncToken,
+          PUBLIC_URL: envPublicOk ? env.PUBLIC_URL : sealed.publicUrl,
+          OWNER_PASSWORD: envOwnerOk ? env.OWNER_PASSWORD : sealed.ownerPassword,
+          SYNC_TOKEN: envSyncOk ? env.SYNC_TOKEN : sealed.syncToken,
           VAULT_NAME: sealed.vaultName || env.VAULT_NAME || 'My Vault',
           ENABLE_CHATGPT_WRITES: env.ENABLE_CHATGPT_WRITES ?? (sealed.enableWrites ? 'true' : 'false'),
           UPDATE_CHANNEL: sealed.updateChannel || env.UPDATE_CHANNEL || DEFAULT_UPDATE_CHANNEL,
@@ -174,18 +179,6 @@ export async function handleSupportDiagnostics(request: Request, env: Env): Prom
   const incomingHash = await digest(rawToken);
   if (incomingHash !== grant.tokenHash) throw new HttpError(401, 'Invalid support token.');
   return Response.json(await buildSafeDiagnostics(env));
-}
-
-async function fetchLatestRelease(): Promise<ReleaseInfo | null> {
-  try {
-    const res = await fetch(`https://api.github.com/repos/${UPSTREAM_REPO}/releases/latest`, {
-      headers: { Accept: 'application/vnd.github+json', 'User-Agent': `obsidian-semantic-engine/${APP_VERSION}` },
-    });
-    if (!res.ok) return null;
-    return parseGitHubRelease(await res.json());
-  } catch {
-    return null;
-  }
 }
 
 const importItemSchema = z.object({
@@ -287,7 +280,10 @@ ${errorMessage ? `<div class="warn">${escapeHtml(errorMessage)}</div>` : ''}
   return renderLayout('Sign In', body);
 }
 
-function renderWizardDashboard(env: Env, origin: string, supportActive: boolean, supportExpiresAt?: string): Response {
+function renderWizardDashboard(env: Env, origin: string, supportActive: boolean, supportExpiresAt?: string, canRotateToken = false): Response {
+  if (isPlaceholderSecret(env.SYNC_TOKEN)) {
+    throw new HttpError(503, 'Device sync token is still a placeholder. Seal or rotate your token before pairing.');
+  }
   const pairingUri = `obsidian://semantic-engine-setup?server=${encodeURIComponent(origin)}&token=${encodeURIComponent(env.SYNC_TOKEN)}`;
   const qrSvg = renderSVG(pairingUri, { ecc: 'M', border: 2 });
   const mcpUrl = `${origin}/mcp`;
@@ -308,11 +304,12 @@ function renderWizardDashboard(env: Env, origin: string, supportActive: boolean,
   <h2>Step 2: Pair Obsidian (Desktop &amp; iPhone)</h2>
   <p>Install the plugin in Obsidian (from <a href="https://github.com/${UPSTREAM_REPO}/releases/latest" target="_blank" rel="noopener">GitHub Releases</a> or BRAT), then pair in one tap:</p>
   <div class="row">
-    <a class="btn" href="${escapeHtml(pairingUri)}">Open in Obsidian (Mac / Windows)</a>
-    <button class="secondary" type="button" onclick="navigator.clipboard.writeText(${JSON.stringify(env.SYNC_TOKEN)})">Copy Device Token</button>
+    <a class="btn" id="pairLink" href="${escapeHtml(pairingUri)}">Open in Obsidian (Mac / Windows)</a>
+    <button class="secondary" type="button" id="copyTokenBtn">Copy Device Token</button>
+    ${canRotateToken ? '<button class="secondary" type="button" id="rotateTokenBtn">Rotate Device Token</button>' : ''}
   </div>
   <p class="muted">On iPhone or iPad, scan this QR code with your camera (generated privately on your own server):</p>
-  <div class="qr">${qrSvg}</div>
+  <div class="qr" id="qrBox">${qrSvg}</div>
 </div>
 
 <div class="card">
@@ -385,12 +382,31 @@ const postJson = async (url, body) => {
   return { ok: res.ok, status: res.status, data: await res.json().catch(() => ({})) };
 };
 
+let currentSyncToken = ${JSON.stringify(env.SYNC_TOKEN)};
+document.getElementById('copyTokenBtn').onclick = () => navigator.clipboard?.writeText(currentSyncToken);
+const rotateBtn = document.getElementById('rotateTokenBtn');
+if (rotateBtn) rotateBtn.onclick = async () => {
+  const r = await postJson('/setup/rotate-token', {});
+  if (r.ok && r.data.sync_token) {
+    currentSyncToken = r.data.sync_token;
+    if (r.data.pairing_uri) document.getElementById('pairLink').setAttribute('href', r.data.pairing_uri);
+    if (r.data.qr_svg) document.getElementById('qrBox').innerHTML = r.data.qr_svg;
+    alert('Device sync token rotated. Re-pair Obsidian devices with the updated link or QR code.');
+  } else {
+    alert(r.data.error || 'Could not rotate device token.');
+  }
+};
+
 async function checkUpdates() {
   const el = document.getElementById('verStatus');
   const box = document.getElementById('changelogBox');
   const res = await fetch('/setup/release-check');
   const d = await res.json().catch(() => ({}));
-  if (!d.latest) { el.textContent = 'Installed: v${escapeHtml(APP_VERSION)} (could not reach GitHub Releases right now).'; return; }
+  if (!d.latest) {
+    el.innerHTML = 'Installed: <strong>v${escapeHtml(APP_VERSION)}</strong>. Offline or GitHub unreachable right now. <a href="https://github.com/${UPSTREAM_REPO}/releases" target="_blank" rel="noopener">Open Releases on GitHub</a>.';
+    if (d.fallback_changelog) { box.style.display = 'block'; box.textContent = d.fallback_changelog; }
+    return;
+  }
   el.innerHTML = d.update_available
     ? '<strong>Update available:</strong> v' + d.latest.version + ' (installed: v' + d.current + ').'
     : 'You are up to date on <strong>v' + d.current + '</strong> (latest stable: v' + d.latest.version + ').';
@@ -428,14 +444,22 @@ document.getElementById('qBtn').onclick = async () => {
 document.getElementById('enableSupportBtn').onclick = async () => {
   const r = await postJson('/setup/support-mode', { action: 'enable' });
   const out = document.getElementById('supportOut');
+  const st = document.getElementById('supportStatus');
   out.style.display = 'block';
   out.textContent = JSON.stringify(r.data, null, 2);
+  if (r.ok && r.data.active) {
+    st.innerHTML = '<strong>Support Mode is ACTIVE</strong> (expires ' + (r.data.expires_at || 'in 60 min') + '). Diagnostics never include note titles, paths or content.';
+  }
 };
 document.getElementById('revokeSupportBtn').onclick = async () => {
   const r = await postJson('/setup/support-mode', { action: 'revoke' });
   const out = document.getElementById('supportOut');
+  const st = document.getElementById('supportStatus');
   out.style.display = 'block';
   out.textContent = JSON.stringify(r.data, null, 2);
+  if (r.ok) {
+    st.innerHTML = 'Support Mode is <strong>OFF</strong> (revoked).';
+  }
 };
 document.getElementById('copyDiagBtn').onclick = async () => {
   const res = await fetch('/setup/diagnostics');
@@ -476,8 +500,8 @@ export async function handleSetupRoute(
       const form = await request.formData();
       const vaultName = String(form.get('vault_name') || 'My Vault').trim().slice(0, 80) || 'My Vault';
       const ownerPassword = String(form.get('owner_password') || '').trim();
-      if (ownerPassword.length < 32) {
-        throw new HttpError(400, 'Owner Password must be at least 32 characters.');
+      if (isPlaceholderSecret(ownerPassword)) {
+        throw new HttpError(400, 'Choose a real random Owner Password of at least 32 characters (placeholder values are not allowed).');
       }
       const sealed: SealedConfig = {
         publicUrl: url.origin,
@@ -546,16 +570,36 @@ export async function handleSetupRoute(
     const rawSupport = await runtime.env.OAUTH_KV.get(SUPPORT_KEY);
     const grant = rawSupport ? (JSON.parse(rawSupport) as SupportGrant) : null;
     const active = !!grant && Date.now() < Date.parse(grant.expiresAt);
-    return renderWizardDashboard(runtime.env, origin, active, grant?.expiresAt);
+    return renderWizardDashboard(runtime.env, origin, active, grant?.expiresAt, runtime.source === 'kv');
+  }
+
+  if (path === '/setup/rotate-token' && request.method === 'POST') {
+    assertSameOriginPost(request, origin);
+    const raw = await runtime.env.OAUTH_KV.get(SEALED_CONFIG_KEY);
+    if (!raw) throw new HttpError(400, 'Device sync token is managed via Wrangler secrets. Rotate with wrangler secret put SYNC_TOKEN.');
+    const sealed = JSON.parse(raw) as SealedConfig;
+    const nextToken = randomHex(32);
+    sealed.syncToken = nextToken;
+    await runtime.env.OAUTH_KV.put(SEALED_CONFIG_KEY, JSON.stringify(sealed));
+    const pairingUri = `obsidian://semantic-engine-setup?server=${encodeURIComponent(origin)}&token=${encodeURIComponent(nextToken)}`;
+    return Response.json({
+      rotated: true,
+      sync_token: nextToken,
+      pairing_uri: pairingUri,
+      qr_svg: renderSVG(pairingUri, { ecc: 'M', border: 2 }),
+    });
   }
 
   if (path === '/setup/release-check' && request.method === 'GET') {
-    const latest = await fetchLatestRelease();
+    const { release, source } = await fetchLatestRelease(APP_VERSION);
     return Response.json({
       current: APP_VERSION,
       channel: runtime.env.UPDATE_CHANNEL || DEFAULT_UPDATE_CHANNEL,
-      latest,
-      update_available: latest ? isNewerVersion(latest.version, APP_VERSION) : false,
+      latest: release,
+      source,
+      update_available: release ? isNewerVersion(release.version, APP_VERSION) : false,
+      fallback_changelog: EMBEDDED_CHANGELOG,
+      releases_url: `https://github.com/${UPSTREAM_REPO}/releases`,
     });
   }
 
@@ -598,7 +642,13 @@ export async function handleSetupRoute(
   if (path === '/setup/search' && request.method === 'POST') {
     assertSameOriginPost(request, origin);
     const { query } = z.object({ query: z.string().trim().min(1).max(500) }).parse(await request.json());
-    return Response.json(await searchNotes(runtime.env, { query, limit: 5 }));
+    try {
+      return Response.json(await searchNotes(runtime.env, { query, limit: 5 }));
+    } catch (e) {
+      const quotaMsg = formatD1QuotaError(e);
+      if (quotaMsg) throw new HttpError(429, quotaMsg);
+      throw e;
+    }
   }
 
   if (path === '/setup/support-mode' && request.method === 'POST') {
