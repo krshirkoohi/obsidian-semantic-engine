@@ -86,4 +86,4 @@ export function endpoint(value: string): string {
 export interface RemoteNote { path: string; sha: string; size?: number }
 export interface RemoteAttachment { path: string; sha: string; size: number; type: string; mime: string }
 export interface NoteContent extends RemoteNote { content: string }
-export interface BaseNote { sha: string; hash: string }
+export interface BaseNote { sha: string; hash: string; mtime?: number; size?: number }

@@ -56,7 +56,7 @@ describe('Cloudflare workerd, D1, KV, OAuth and MCP integration',()=>{
   it('indexes only eligible Markdown and resolves graph links',async()=>{
     const result=await h.sync();expect(result.complete).toBe(true);expect(result.indexed_notes).toBe(2);
     const rows=await h.db.prepare('SELECT path FROM notes').all();expect(rows.results).toHaveLength(2);
-    const links=await h.db.prepare('SELECT * FROM links').all();expect(links.results).toContainEqual({source:'Days/2026-10-04.md',target:'People/Example Person.md'});
+    const links=await h.db.prepare('SELECT source,target FROM links').all();expect(links.results).toContainEqual({source:'Days/2026-10-04.md',target:'People/Example Person.md'});
     const second=await h.sync();expect(second.processed).toBe(0);
   });
   it('performs hybrid retrieval with citations, date and tag filters',async()=>{

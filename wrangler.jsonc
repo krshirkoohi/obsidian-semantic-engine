@@ -25,17 +25,20 @@
   ],
   "durable_objects": {
     "bindings": [
-      { "name": "MIRROR", "class_name": "MirrorCoordinator" }
+      { "name": "MIRROR", "class_name": "MirrorCoordinator" },
+      { "name": "VAULT", "class_name": "VaultCoordinator" }
     ]
   },
   "migrations": [
-    { "tag": "v1", "new_sqlite_classes": ["MirrorCoordinator"] }
+    { "tag": "v1", "new_sqlite_classes": ["MirrorCoordinator"] },
+    { "tag": "v2", "new_sqlite_classes": ["VaultCoordinator"] }
   ],
   "triggers": {
     "crons": ["*/15 * * * *"]
   },
   "vars": {
     "STORAGE_BACKEND": "r2",
+    "VAULT_ENGINE": "do",
     "VAULT_NAME": "My Vault",
     "EXCLUDED_PREFIXES": "Private\nTemplates",
     "ENABLE_CHATGPT_WRITES": "false",

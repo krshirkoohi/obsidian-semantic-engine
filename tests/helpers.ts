@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { readFile,mkdir } from 'node:fs/promises';
 export const ORIGIN='https://engine.example',SYNC_TOKEN='sync-test-'.repeat(8),PASSWORD='owner-test-'.repeat(8);
 export const hash=(s:string)=>createHash('sha1').update(s).digest('hex');
-export async function harness(backend: "github" | "r2" = "github") {
+export async function harness(backend: "github" | "r2" = "github", extraBindings: Record<string, string> = {}) {
   await mkdir('dist',{recursive:true});
   await build({entryPoints:['src/worker/index.ts'],outfile:'dist/test-worker.mjs',bundle:true,platform:'browser',format:'esm',target:'es2022',external:['cloudflare:workers','node:*'],conditions:['workerd','worker','browser']});
   const notes=new Map<string,string>(),blobs=new Map<string,string>();let commit=0,isPrivate=true,truncated=false;
@@ -27,14 +27,16 @@ export async function harness(backend: "github" | "r2" = "github") {
   };
   const mf=new Miniflare(convertV4MiniflareOptions({workers:[{
     name:'engine',modules:true,scriptPath:'dist/test-worker.mjs',compatibilityDate:'2026-10-01',compatibilityFlags:['nodejs_compat','global_fetch_strictly_public'],
-    bindings:{STORAGE_BACKEND:backend,PUBLIC_URL:ORIGIN,SYNC_TOKEN,OWNER_PASSWORD:PASSWORD,GITHUB_TOKEN:'test-github-token',GITHUB_REPOSITORY:'test/private-vault',GITHUB_BRANCH:'main',VAULT_NAME:'Test vault',EXCLUDED_PREFIXES:'Private',ENABLE_CHATGPT_WRITES:'true'},
-    r2Buckets:{VAULT_R2:'test-vault'},d1Databases:{DB:'test-db'},kvNamespaces:{OAUTH_KV:'oauth'},durableObjects:{MIRROR:{className:'MirrorCoordinator',useSQLite:true}},
+    bindings:{STORAGE_BACKEND:backend,PUBLIC_URL:ORIGIN,SYNC_TOKEN,OWNER_PASSWORD:PASSWORD,GITHUB_TOKEN:'test-github-token',GITHUB_REPOSITORY:'test/private-vault',GITHUB_BRANCH:'main',VAULT_NAME:'Test vault',EXCLUDED_PREFIXES:'Private',ENABLE_CHATGPT_WRITES:'true',...extraBindings},
+    r2Buckets:{VAULT_R2:'test-vault'},d1Databases:{DB:'test-db'},kvNamespaces:{OAUTH_KV:'oauth'},durableObjects:{MIRROR:{className:'MirrorCoordinator',useSQLite:true},VAULT:{className:'VaultCoordinator',useSQLite:true}},
     serviceBindings:{AI:{name:'services',entrypoint:'FakeAI'},VECTORIZE:{name:'services',entrypoint:'FakeVectors'}},outboundService:outbound as any,
   },{name:'services',modules:true,scriptPath:'tests/fixtures/services.mjs',compatibilityDate:'2026-10-01'}]}));
   const db=await mf.getD1Database('DB');
   const schema=await readFile('migrations/0001_initial.sql','utf8');
+  const schema2=await readFile('migrations/0002_delta_sync.sql','utf8');
   // D1 exec requires one SQL statement per line, including triggers.
   await db.exec(schema.replace(/CREATE TRIGGER[\s\S]*?END;/g,s=>s.replace(/\n/g,' ')).replace(/CREATE TABLE[\s\S]*?\);/g,s=>s.replace(/\n/g,' ')));
+  await db.exec(schema2.split('\n').filter(l=>l.trim()&&!l.trim().startsWith('--')).join('\n'));
   const bindings=await mf.getBindings();
   const call=(path:string,init:RequestInit={})=>mf.dispatchFetch(ORIGIN+path,init as any);
   const api=(path:string,method='GET',body?:unknown)=>call(path,{method,headers:{Authorization:`Bearer ${SYNC_TOKEN}`,'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});

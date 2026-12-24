@@ -4,6 +4,7 @@ import { isConflictError } from './sync';
 export interface LocalBinaryVault {
   paths(): Promise<string[]>;
   readBinary(path: string): Promise<ArrayBuffer | null>;
+  stat?(path: string): Promise<{ mtime: number; size: number } | null>;
   writeBinary(path: string, data: ArrayBuffer): Promise<void>;
   trash(path: string): Promise<void>;
   conflictBinary(path: string, data: ArrayBuffer, sha: string): Promise<void>;
@@ -17,7 +18,7 @@ export interface RemoteBinaryVault {
 }
 
 export interface AttachmentSyncState {
-  files: Record<string, { sha: string; size: number }>;
+  files: Record<string, { sha: string; size: number; mtime?: number }>;
   deleted: string[];
 }
 
@@ -53,9 +54,21 @@ export async function syncAttachments(
 
   for (const path of [...paths].sort()) {
     try {
-      const bytes = await local.readBinary(path);
       const r = remoteMap.get(path);
       const base = state.files[path];
+      const st = local.stat ? await local.stat(path) : null;
+      if (st) {
+        if (st.size > MAX_ATTACHMENT_BYTES) {
+          skipped.push(path);
+          continue;
+        }
+        // Fast-path: if remote SHA, local mtime and local size are unchanged, skip binary disk read and SHA-256 hashing.
+        if (r && base && base.sha === r.sha && base.mtime !== undefined && base.mtime === st.mtime && base.size === st.size) {
+          state.deleted = state.deleted.filter(p => p !== path);
+          continue;
+        }
+      }
+      const bytes = await local.readBinary(path);
       if (bytes !== null) state.deleted = state.deleted.filter(p => p !== path);
 
       if (bytes !== null && bytes.byteLength > MAX_ATTACHMENT_BYTES) {
@@ -85,7 +98,8 @@ export async function syncAttachments(
         }
         const fresh = await remote.read(path);
         await local.writeBinary(path, fresh.data);
-        state.files[path] = { sha: fresh.sha, size: fresh.data.byteLength };
+        const postSt = local.stat ? await local.stat(path) : null;
+        state.files[path] = { sha: fresh.sha, size: fresh.data.byteLength, ...(postSt ? { mtime: postSt.mtime } : {}) };
         pulled++;
         await checkpoint();
         continue;
@@ -106,7 +120,7 @@ export async function syncAttachments(
         }
         const meta = attachmentMeta(path)!;
         const written = await remote.write(path, bytes, meta.mime, null);
-        state.files[path] = { sha: written.sha, size: written.size };
+        state.files[path] = { sha: written.sha, size: written.size, ...(st ? { mtime: st.mtime } : {}) };
         pushed++;
         await checkpoint();
         continue;
@@ -114,14 +128,14 @@ export async function syncAttachments(
 
       if (bytes !== null && r) {
         if (sha === r.sha) {
-          state.files[path] = { sha: r.sha, size: bytes.byteLength };
+          state.files[path] = { sha: r.sha, size: bytes.byteLength, ...(st ? { mtime: st.mtime } : {}) };
           await checkpoint();
           continue;
         }
         if (base && r.sha === base.sha) {
           const meta = attachmentMeta(path)!;
           const written = await remote.write(path, bytes, meta.mime, base.sha);
-          state.files[path] = { sha: written.sha, size: written.size };
+          state.files[path] = { sha: written.sha, size: written.size, ...(st ? { mtime: st.mtime } : {}) };
           pushed++;
           await checkpoint();
           continue;
@@ -129,7 +143,8 @@ export async function syncAttachments(
         if (base && sha === base.sha) {
           const fresh = await remote.read(path);
           await local.writeBinary(path, fresh.data);
-          state.files[path] = { sha: fresh.sha, size: fresh.data.byteLength };
+          const postSt = local.stat ? await local.stat(path) : null;
+          state.files[path] = { sha: fresh.sha, size: fresh.data.byteLength, ...(postSt ? { mtime: postSt.mtime } : {}) };
           pulled++;
           await checkpoint();
           continue;

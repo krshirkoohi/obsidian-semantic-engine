@@ -304,11 +304,13 @@ export async function searchNotes(env: Env, input: SearchInput) {
 }
 
 export async function getContext(env: Env, path: string) {
+  const vault = openVault(env);
   const note = await env.DB.prepare('SELECT * FROM notes WHERE path=? AND active=1').bind(path).first<NoteRow>();
   const links = await env.DB.prepare(`SELECT DISTINCT n.path,n.title FROM links l JOIN notes n ON n.path=CASE WHEN l.source=? THEN l.target ELSE l.source END WHERE (l.source=? OR l.target=?) AND n.active=1 LIMIT 20`).bind(path, path, path).all();
-  const excluded = openVault(env).excluded;
+  const excluded = vault.excluded;
+  const fullContent = note ? (note.content || (note.sha ? await vault.blob(note.sha) : '')) : '';
   return {
-    note: note ? { ...note, content: note.content.slice(0, 48000), truncated: note.content.length > 48000 } : null,
+    note: note ? { ...note, content: fullContent.slice(0, 48000), truncated: fullContent.length > 48000 } : null,
     linked_notes: links.results.filter((n: any) => included(n.path, excluded)),
     relation: 'Explicit resolved wikilinks, Markdown links and backlinks. Ambiguous links are omitted.',
   };
