@@ -6,7 +6,7 @@ This guide walks a non-developer owner from a fresh Cloudflare account to their 
 
 1. Click the **Deploy to Cloudflare** button in [README.md](../README.md).
 2. Sign in to (or create) your own Cloudflare account and connect GitHub when prompted so Cloudflare can create your private fork and enable automatic updates.
-3. Choose a deployment name (for example `kourosh-notes`) and set the deploy command to `npm run cf:deploy` (if not pre-filled).
+3. Choose a deployment name (for example `my-notes`) and set the deploy command to `npm run cf:deploy` (if not pre-filled).
 4. Click **Create and Deploy**. Cloudflare automatically creates your private Worker, R2 bucket, D1 database, KV namespace and Vectorize index, runs the database schema migration, and starts your server.
 
 ## Part 2: Guided Browser Wizard (~5 minutes)

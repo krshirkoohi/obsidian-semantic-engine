@@ -7,7 +7,7 @@ import { fetchLatestRelease, formatD1QuotaError, htmlToMarkdown, isNewerVersion,
 import { applyPluginUpdate, checkLatestPluginRelease, type PluginFsAdapter } from '../src/plugin/updater';
 import { deriveResourceNames, runSafeDeploy } from '../scripts/cf-deploy.mjs';
 
-const FRESH_ORIGIN = 'https://kourosh-notes.workers.dev';
+const FRESH_ORIGIN = 'https://example-notes.workers.dev';
 
 async function freshOneClickHarness(extraBindings: Record<string, string> = {}) {
   await mkdir('dist', { recursive: true });
@@ -39,9 +39,9 @@ async function freshOneClickHarness(extraBindings: Record<string, string> = {}) 
             UPDATE_CHANNEL: 'stable',
             ...extraBindings,
           },
-          r2Buckets: { VAULT_R2: 'kourosh-vault' },
-          d1Databases: { DB: 'kourosh-db' },
-          kvNamespaces: { OAUTH_KV: 'kourosh-oauth' },
+          r2Buckets: { VAULT_R2: 'example-vault' },
+          d1Databases: { DB: 'example-db' },
+          kvNamespaces: { OAUTH_KV: 'example-oauth' },
           durableObjects: { MIRROR: { className: 'MirrorCoordinator', useSQLite: true } },
           serviceBindings: {
             AI: { name: 'services', entrypoint: 'FakeAI' },
@@ -89,8 +89,8 @@ describe('non-developer onboarding, Apple Notes import, privacy boundary and upd
       expect(setupGet.status).toBe(200);
       expect(await setupGet.text()).toContain('Seal your private vault');
 
-      const ownerPassword = 'kourosh-private-passphrase-2026-secure-0001';
-      const sealForm = new URLSearchParams({ vault_name: "Kourosh's Vault", owner_password: ownerPassword });
+      const ownerPassword = 'vault-private-passphrase-2026-secure-0001';
+      const sealForm = new URLSearchParams({ vault_name: "Example Vault", owner_password: ownerPassword });
       const sealedRes = await h.call('/setup/seal', {
         method: 'POST',
         headers: { Origin: FRESH_ORIGIN, 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -205,8 +205,8 @@ describe('non-developer onboarding, Apple Notes import, privacy boundary and upd
   });
 
   it('verifies SHA-256 checksums, backs up, updates and rolls back cleanly on plugin self-update', async () => {
-    const newMain = '/* plugin v0.4.0 */';
-    const newManifest = JSON.stringify({ id: 'obsidian-semantic-engine', version: '0.4.0' });
+    const newMain = '/* plugin v9.9.0 */';
+    const newManifest = JSON.stringify({ id: 'obsidian-semantic-engine', version: '9.9.0' });
     const newStyles = '.semantic-engine { color: green; }';
     const sums = [
       `${await digest(newMain)}  main.js`,
@@ -215,10 +215,10 @@ describe('non-developer onboarding, Apple Notes import, privacy boundary and upd
     ].join('\n');
 
     const releasePayload = {
-      tag_name: '0.4.0',
-      name: 'Semantic Engine 0.4.0',
+      tag_name: '9.9.0',
+      name: 'Semantic Engine 9.9.0',
       published_at: '2026-12-25T10:00:00Z',
-      html_url: 'https://github.com/krshirkoohi/obsidian-semantic-engine/releases/tag/0.4.0',
+      html_url: 'https://github.com/krshirkoohi/obsidian-semantic-engine/releases/tag/9.9.0',
       body: '- One-click updates\n- Apple Notes import',
       assets: [
         { name: 'SHA256SUMS.txt', browser_download_url: 'https://dl.example/SHA256SUMS.txt' },
@@ -239,7 +239,7 @@ describe('non-developer onboarding, Apple Notes import, privacy boundary and upd
 
     const check = await checkLatestPluginRelease(fetcher);
     expect(check.updateAvailable).toBe(true);
-    expect(check.latest?.version).toBe('0.4.0');
+    expect(check.latest?.version).toBe('9.9.0');
     expect(check.latest?.changelog).toContain('Apple Notes import');
 
     // Happy path with backup creation
@@ -257,7 +257,7 @@ describe('non-developer onboarding, Apple Notes import, privacy boundary and upd
     };
 
     const applied = await applyPluginUpdate(check.latest!, 'p', fs, fetcher);
-    expect(applied.version).toBe('0.4.0');
+    expect(applied.version).toBe('9.9.0');
     expect(disk.get('p/main.js')).toBe(newMain);
     expect(disk.get('p/.backup/main.js')).toBe('old-main');
 
@@ -296,7 +296,7 @@ describe('non-developer onboarding, Apple Notes import, privacy boundary and upd
       runWrangler: (args: string[]) => {
         calls.push(args);
         if (args[0] === 'deployments') return { ok: true, stdout: `Version ID: ${prevId}`, stderr: '' };
-        if (args[0] === 'deploy') return { ok: true, stdout: 'Published https://kourosh.example.workers.dev', stderr: '' };
+        if (args[0] === 'deploy') return { ok: true, stdout: 'Published https://notes-app.demo-acct.workers.dev', stderr: '' };
         return { ok: true, stdout: 'ok', stderr: '' };
       },
       fetchHealth: async () => ({ ok: healthOk, status: healthOk ? 200 : 500 }),
@@ -315,9 +315,9 @@ describe('non-developer onboarding, Apple Notes import, privacy boundary and upd
     };
     const okResult = await runSafeDeploy(delayedDeps, {
       configPath: 'wrangler.jsonc',
-      workerName: 'kourosh',
-      r2Bucket: 'kourosh-vault',
-      vectorizeIndex: 'kourosh-vec',
+      workerName: 'example-notes',
+      r2Bucket: 'example-vault',
+      vectorizeIndex: 'example-vec',
       maxHealthAttempts: 6,
       retryDelayMs: 0,
     });
@@ -333,9 +333,9 @@ describe('non-developer onboarding, Apple Notes import, privacy boundary and upd
     await expect(
       runSafeDeploy(makeDeps(false), {
         configPath: 'wrangler.jsonc',
-        workerName: 'kourosh',
-        r2Bucket: 'kourosh-vault',
-        vectorizeIndex: 'kourosh-vec',
+        workerName: 'example-notes',
+        r2Bucket: 'example-vault',
+        vectorizeIndex: 'example-vec',
         maxHealthAttempts: 3,
         retryDelayMs: 0,
       })
@@ -353,9 +353,9 @@ describe('non-developer onboarding, Apple Notes import, privacy boundary and upd
     await expect(
       runSafeDeploy(d1LimitDeps, {
         configPath: 'wrangler.jsonc',
-        workerName: 'kourosh',
-        r2Bucket: 'kourosh-vault',
-        vectorizeIndex: 'kourosh-vec',
+        workerName: 'example-notes',
+        r2Bucket: 'example-vault',
+        vectorizeIndex: 'example-vec',
       })
     ).rejects.toThrow('Workers Paid ($5/month)');
 

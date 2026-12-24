@@ -2,8 +2,12 @@
 
 Plain-English summary of each release.
 
-## 0.4.0 (Upcoming)
+## 0.4.0
 
+- **Scalable cursor-based delta sync (`VaultCoordinator` SQLite DO):** Replaced the monolithic R2 manifest and 5,000-note cap with a per-vault SQLite Durable Object, ordered change journal, Free-Tier-bounded delta pull/push (max 20 ops/batch), consistent snapshot recovery (`410 Gone`), and tenant-scoped keys.
+- **Offline-first IndexedDB plugin & fast-path PDF/image sync:** Moved note and attachment sync state off `localStorage` onto IndexedDB, added calm offline change queueing with automatic sync on reconnect, and added zero-disk-read `mtime`/`size` fast-paths for both Markdown notes and PDF/image attachments (with visible >10 MB skip notices).
+- **Incremental indexing & automated daily R2 backups:** Replaced full-vault mirror scans and global wikilink rebuilds with a durable indexing outbox (5-retry cap), eliminated duplicate full-note text in D1 (R2-backed `fetch`/`get_context`), and added automated daily checksummed R2 backup snapshots plus 1-command DO-from-R2 rebuild recovery.
+- **OAuth write consent metadata fix (#10):** Removed read-only `requiredScopes` from protected-resource metadata so `/authorize` consent manages read-only vs read-write scopes cleanly across token refreshes.
 - **Configurable search retrieval modes (`hybrid`, `semantic`, `keyword`) & diagnostics:** Added optional `mode` parameter to MCP `search` (defaulting to `hybrid` for backwards compatibility), per-method timings, raw keyword/semantic scores and ranks, candidate counts, explicit fallback reasons and SQL date/path pushdown for filtered queries.
 - **One-click Cloudflare setup:** Deploy straight from GitHub with a single "Deploy to Cloudflare" button, automatic database migrations and no terminal required.
 - **Built-in browser setup wizard (`/setup`):** Seal your private password, pair Mac and iPhone by QR code, import existing Markdown or Apple Notes exports, connect ChatGPT and run your first search in under ten minutes.
