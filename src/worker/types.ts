@@ -1,6 +1,7 @@
 import type { OAuthHelpers } from '@cloudflare/workers-oauth-provider';
 export interface Env {
   STORAGE_BACKEND?: string;
+  VAULT_ENGINE?: string;
   VAULT_R2?: R2Bucket;
   DB: D1Database;
   VECTORIZE: VectorizeIndex;

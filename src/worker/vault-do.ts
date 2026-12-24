@@ -714,6 +714,202 @@ export class VaultCoordinator {
     return { path, sha: head.sha, content: rev.content, seq: head.updated_seq, commit: String(this.headSeq()) };
   }
 
+  private listNotes() {
+    const rows = this.sql()
+      .exec<HeadRow>(`SELECT * FROM heads WHERE kind = 'note' AND deleted = 0 ORDER BY path ASC`)
+      .toArray();
+    const notes: RemoteNote[] = rows
+      .filter(r => included(r.path, this.excluded))
+      .map(r => ({ path: r.path, sha: r.sha, size: r.size }));
+    return { commit: String(this.headSeq()), notes };
+  }
+
+  private async history(scope: VaultScope, path: string, limit = 20) {
+    this.allowedNote(path);
+    const safeLimit = Math.max(1, Math.min(100, Math.floor(limit || 20)));
+    const head = this.getHead(path, 'note');
+    let sha: string | null = head?.sha ?? null;
+    const versions: { sha: string; at: string; deleted: boolean; content: string | null }[] = [];
+    while (sha && versions.length < safeLimit) {
+      const rev = await this.readRevisionBlob(scope, sha);
+      if (rev.path !== path) throw new HttpError(503, 'Invalid history chain.');
+      versions.push({ sha, at: rev.at, deleted: rev.content === null, content: rev.content });
+      sha = rev.previous;
+    }
+    return { path, versions, truncated: sha !== null };
+  }
+
+  private async readRevision(scope: VaultScope, path: string, targetSha: string) {
+    this.allowedNote(path);
+    if (!VALID_SHA(targetSha)) throw new HttpError(400, 'Invalid revision.');
+    const head = this.getHead(path, 'note');
+    let sha: string | null = head?.sha ?? null;
+    for (let count = 0; sha && count < 100; count++) {
+      const rev = await this.readRevisionBlob(scope, sha);
+      if (rev.path !== path) throw new HttpError(503, 'Invalid history chain.');
+      if (sha === targetSha) {
+        if (rev.content !== null) validateMarkdown(rev.content);
+        return { path, sha, at: rev.at, deleted: rev.content === null, content: rev.content };
+      }
+      sha = rev.previous;
+    }
+    throw new HttpError(404, 'Revision is not among the 100 most recent committed versions of this note.');
+  }
+
+  private deliveryQueue(offset = 0, limit = 50) {
+    const safeOffset = Math.max(0, Math.floor(offset || 0));
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(limit || 50)));
+    const rows = this.sql()
+      .exec<{ op_id: string; path: string; sha: string; deleted: number }>(
+        `SELECT o.op_id, o.path, o.sha, o.deleted
+         FROM operations o
+         JOIN heads h ON h.path = o.path AND h.kind = 'note' AND h.sha = o.sha
+         ORDER BY o.seq ASC
+         LIMIT ? OFFSET ?`,
+        safeLimit + 1,
+        safeOffset
+      )
+      .toArray();
+    const hasMore = rows.length > safeLimit;
+    const page = rows.slice(0, safeLimit).filter(r => included(r.path, this.excluded));
+    return {
+      deliveries: page.map(r => ({ id: r.op_id, path: r.path, sha: r.sha, deleted: r.deleted === 1 })),
+      next_offset: hasMore ? safeOffset + safeLimit : null,
+    };
+  }
+
+  private updateCursor(deviceId: string, ackSeq: number) {
+    if (!VALID_OP_ID(deviceId)) throw new HttpError(400, 'Invalid device ID.');
+    if (!Number.isInteger(ackSeq) || ackSeq < 0) throw new HttpError(400, 'Invalid cursor value.');
+    const at = new Date().toISOString();
+    this.sql().exec(
+      `INSERT INTO devices(device_id, ack_seq, last_seen_at) VALUES (?, ?, ?)
+       ON CONFLICT(device_id) DO UPDATE SET ack_seq = MAX(ack_seq, excluded.ack_seq), last_seen_at = excluded.last_seen_at`,
+      deviceId,
+      ackSeq,
+      at
+    );
+    return { device_id: deviceId, ack_seq: ackSeq, head_seq: this.headSeq() };
+  }
+
+  private async pushBatch(scope: VaultScope, ops: VaultMutationInput[]) {
+    // Cap at 20 ops per request so worst-case rename batches (2 R2 PUTs each)
+    // stay safely under Cloudflare Workers Free Tier's 50-subrequest limit.
+    if (!Array.isArray(ops) || ops.length === 0 || ops.length > 20) {
+      throw new HttpError(400, 'Push batch must contain between 1 and 20 operations.');
+    }
+    const results: Array<{
+      op_id: string;
+      ok: boolean;
+      status: number;
+      seq?: number;
+      path?: string;
+      old_path?: string | null;
+      sha?: string;
+      deleted?: boolean;
+      replayed?: boolean;
+      error?: string;
+    }> = [];
+    for (const op of ops) {
+      try {
+        const res = await this.mutate(scope, op);
+        results.push({
+          op_id: op.op_id,
+          ok: true,
+          status: 200,
+          seq: res.seq,
+          path: res.path,
+          old_path: res.old_path,
+          sha: res.sha,
+          deleted: res.deleted,
+          replayed: 'replayed' in res ? Boolean(res.replayed) : false,
+        });
+      } catch (e) {
+        results.push({
+          op_id: op?.op_id || '',
+          ok: false,
+          status: e instanceof HttpError ? e.status : 500,
+          error: e instanceof HttpError ? e.message : 'Operation failed.',
+        });
+      }
+    }
+    return { head_seq: this.headSeq(), results };
+  }
+
+  private listAttachments(): { commit: string; attachments: RemoteAttachment[]; total_bytes: number } {
+    const rows = this.sql()
+      .exec<HeadRow>(`SELECT * FROM heads WHERE kind = 'attachment' AND deleted = 0 ORDER BY path ASC`)
+      .toArray();
+    const attachments: RemoteAttachment[] = [];
+    let total_bytes = 0;
+    for (const r of rows) {
+      if (!includedAttachment(r.path, this.excluded)) continue;
+      const meta = attachmentMeta(r.path);
+      if (!meta) continue;
+      attachments.push({ path: r.path, sha: r.sha, size: r.size, type: meta.type, mime: r.mime || meta.mime });
+      total_bytes += r.size;
+    }
+    return { commit: String(this.headSeq()), attachments, total_bytes };
+  }
+
+  private async readAttachment(scope: VaultScope, path: string) {
+    this.allowedAttachment(path);
+    const head = this.getHead(path, 'attachment');
+    if (!head || head.deleted) throw new HttpError(404, 'Attachment not found.');
+    const bucket = this.bucket();
+    let obj = await bucket.get(r2AttachmentKey(scope, head.sha));
+    if (!obj && isDefaultScope(scope)) obj = await bucket.get(`vault/attachments/${head.sha}`);
+    if (!obj) throw new HttpError(503, 'Missing R2 attachment blob. Restore from backup.');
+    const bytes = await obj.arrayBuffer();
+    if ((await digestBytes(bytes)) !== head.sha) throw new HttpError(503, 'R2 attachment failed integrity check.');
+    return { path, sha: head.sha, size: bytes.byteLength, mime: head.mime || 'application/octet-stream', bytes };
+  }
+
+  private removeAttachment(opId: string, path: string, expectedSha: string) {
+    this.allowedAttachment(path);
+    if (!VALID_OP_ID(opId)) throw new HttpError(400, 'Invalid operation ID.');
+    if (!VALID_SHA(expectedSha)) throw new HttpError(400, 'A valid expected attachment revision is required.');
+    const at = new Date().toISOString();
+    const seq = this.ctx.storage.transactionSync(() => {
+      const sql = this.sql();
+      const head = this.getHead(path, 'attachment');
+      if (!head || head.deleted || head.sha !== expectedSha) {
+        throw new HttpError(409, 'The attachment changed on another device. Refresh before deleting.');
+      }
+      sql.exec(
+        `INSERT INTO journal(op_id, kind, path, old_path, sha, prev_sha, size, mime, deleted, at)
+         VALUES (?, 'attachment_delete', ?, NULL, ?, ?, 0, ?, 1, ?)`,
+        opId,
+        path,
+        head.sha,
+        head.sha,
+        head.mime,
+        at
+      );
+      const nextSeq = sql.exec<{ seq: number }>('SELECT last_insert_rowid() AS seq').toArray()[0].seq;
+      sql.exec(
+        `INSERT OR REPLACE INTO heads(path, path_lower, kind, sha, size, mime, deleted, updated_seq, updated_at)
+         VALUES (?, ?, 'attachment', ?, 0, ?, 1, ?, ?)`,
+        path,
+        path.toLowerCase(),
+        head.sha,
+        head.mime,
+        nextSeq,
+        at
+      );
+      sql.exec(
+        `INSERT OR REPLACE INTO index_outbox(seq, path, kind, sha, deleted, attempts, next_retry_at, last_error)
+         VALUES (?, ?, 'attachment', ?, 1, 0, 0, NULL)`,
+        nextSeq,
+        path,
+        head.sha
+      );
+      this.setMeta('head_seq', String(nextSeq));
+      return nextSeq;
+    });
+    return { path, deleted: true as const, seq, commit: String(seq) };
+  }
+
   private delta(cursor: number, limit = 200) {
     const safeLimit = Math.max(1, Math.min(500, Math.floor(limit || 200)));
     const minRetained = Number(this.getMeta('min_retained_seq') || '0');
@@ -1093,8 +1289,45 @@ export class VaultCoordinator {
         const body = (await request.json()) as VaultMutationInput;
         return Response.json(await this.mutate(scope, body));
       }
+      if (url.pathname === '/push' && request.method === 'POST') {
+        const body = (await request.json()) as { operations: VaultMutationInput[] };
+        return Response.json(await this.pushBatch(scope, body.operations));
+      }
       if (url.pathname === '/read' && request.method === 'GET') {
         return Response.json(await this.readNote(scope, url.searchParams.get('path') || ''));
+      }
+      if (url.pathname === '/list' && request.method === 'GET') {
+        return Response.json(this.listNotes());
+      }
+      if (url.pathname === '/history' && request.method === 'GET') {
+        return Response.json(await this.history(scope, url.searchParams.get('path') || '', Number(url.searchParams.get('limit') || '20')));
+      }
+      if (url.pathname === '/revision' && request.method === 'GET') {
+        return Response.json(await this.readRevision(scope, url.searchParams.get('path') || '', url.searchParams.get('sha') || ''));
+      }
+      if (url.pathname === '/deliveries' && request.method === 'GET') {
+        return Response.json(this.deliveryQueue(Number(url.searchParams.get('offset') || '0'), Number(url.searchParams.get('limit') || '50')));
+      }
+      if (url.pathname === '/cursor' && request.method === 'POST') {
+        const body = (await request.json()) as { device_id: string; ack_seq: number };
+        return Response.json(this.updateCursor(body.device_id, body.ack_seq));
+      }
+      if (url.pathname === '/attachments' && request.method === 'GET') {
+        return Response.json(this.listAttachments());
+      }
+      if (url.pathname === '/attachment' && request.method === 'GET') {
+        const item = await this.readAttachment(scope, url.searchParams.get('path') || '');
+        return new Response(item.bytes, {
+          headers: {
+            'Content-Type': item.mime,
+            'X-Attachment-Sha': item.sha,
+            'X-Content-Type-Options': 'nosniff',
+          },
+        });
+      }
+      if (url.pathname === '/attachment' && request.method === 'DELETE') {
+        const body = (await request.json()) as { operation_id?: string; path: string; expected_sha: string };
+        return Response.json(this.removeAttachment(body.operation_id || crypto.randomUUID(), body.path, body.expected_sha));
       }
       if (url.pathname === '/delta' && request.method === 'GET') {
         const cursor = Number(url.searchParams.get('cursor') || '0');
