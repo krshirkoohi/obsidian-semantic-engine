@@ -7,6 +7,7 @@ export interface Env {
   AI: Ai;
   OAUTH_KV: KVNamespace;
   MIRROR: DurableObjectNamespace;
+  VAULT?: DurableObjectNamespace;
   OAUTH_PROVIDER: OAuthHelpers;
   GITHUB_TOKEN: string;
   GITHUB_REPOSITORY: string;

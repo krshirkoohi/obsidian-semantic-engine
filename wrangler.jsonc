@@ -25,11 +25,13 @@
   ],
   "durable_objects": {
     "bindings": [
-      { "name": "MIRROR", "class_name": "MirrorCoordinator" }
+      { "name": "MIRROR", "class_name": "MirrorCoordinator" },
+      { "name": "VAULT", "class_name": "VaultCoordinator" }
     ]
   },
   "migrations": [
-    { "tag": "v1", "new_sqlite_classes": ["MirrorCoordinator"] }
+    { "tag": "v1", "new_sqlite_classes": ["MirrorCoordinator"] },
+    { "tag": "v2", "new_sqlite_classes": ["VaultCoordinator"] }
   ],
   "triggers": {
     "crons": ["*/15 * * * *"]

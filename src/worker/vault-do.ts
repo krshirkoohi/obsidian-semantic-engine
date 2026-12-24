@@ -1,0 +1,1167 @@
+import {
+  attachmentMeta,
+  attachmentPath,
+  digest,
+  digestBytes,
+  HttpError,
+  included,
+  includedAttachment,
+  MAX_ATTACHMENT_BYTES,
+  notePath,
+  validateMarkdown,
+  type RemoteAttachment,
+  type RemoteNote,
+} from '../shared';
+import type { Env } from './types';
+
+export interface VaultScope {
+  tenantId: string;
+  vaultId: string;
+}
+
+export const DEFAULT_VAULT_SCOPE: VaultScope = { tenantId: 'default', vaultId: 'default' };
+
+const SCOPE_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+const VALID_OP_ID = (id: string) => /^[a-zA-Z0-9_-]{16,100}$/.test(id);
+const VALID_SHA = (sha: string) => /^[a-f0-9]{64}$/.test(sha);
+const LEGACY_MANIFEST_KEY = 'vault/manifest.json';
+
+export function validateScope(scope: VaultScope): VaultScope {
+  if (!SCOPE_RE.test(scope.tenantId) || !SCOPE_RE.test(scope.vaultId)) {
+    throw new HttpError(400, 'Invalid tenant or vault identifier.');
+  }
+  return { tenantId: scope.tenantId, vaultId: scope.vaultId };
+}
+
+export function vaultDoName(scope: VaultScope): string {
+  const s = validateScope(scope);
+  return `vault:${s.tenantId}:${s.vaultId}`;
+}
+
+export function isDefaultScope(scope: VaultScope): boolean {
+  return scope.tenantId === 'default' && scope.vaultId === 'default';
+}
+
+export function r2Prefix(scope: VaultScope): string {
+  const s = validateScope(scope);
+  return `tenants/${s.tenantId}/vaults/${s.vaultId}`;
+}
+
+export function r2RevisionKey(scope: VaultScope, sha: string): string {
+  return `${r2Prefix(scope)}/revisions/${sha}.json`;
+}
+
+export function r2AttachmentKey(scope: VaultScope, sha: string): string {
+  return `${r2Prefix(scope)}/attachments/${sha}`;
+}
+
+export function r2BackupKey(scope: VaultScope, seq: number, timestamp: string): string {
+  return `${r2Prefix(scope)}/backups/snapshot-${seq}-${timestamp.replace(/[:.]/g, '-')}.json`;
+}
+
+type RevisionBlob = { path: string; content: string | null; previous: string | null; at: string };
+
+type LegacyManifest = {
+  commit: string;
+  heads: Record<string, { sha: string; size: number; deleted: boolean }>;
+  attachments?: Record<string, { sha: string; size: number; mime: string; deleted: boolean; at: string }>;
+  operations?: Record<string, { id: string; path: string; sha: string; commit: string; deleted: boolean; fingerprint: string; at: string }>;
+};
+
+export type VaultMutationInput = {
+  op_id: string;
+  kind: 'write' | 'append' | 'delete' | 'restore' | 'rename';
+  path: string;
+  old_path?: string;
+  expected_sha: string | null;
+  content?: string;
+  revision?: string;
+};
+
+export interface JournalEvent {
+  seq: number;
+  op_id: string;
+  kind: string;
+  path: string;
+  old_path: string | null;
+  sha: string;
+  prev_sha: string | null;
+  size: number;
+  mime: string | null;
+  deleted: boolean;
+  at: string;
+}
+
+type HeadRow = {
+  path: string;
+  path_lower: string;
+  kind: string;
+  sha: string;
+  size: number;
+  mime: string | null;
+  deleted: number;
+  updated_seq: number;
+  updated_at: string;
+};
+
+type OpRow = {
+  op_id: string;
+  seq: number;
+  path: string;
+  old_path: string | null;
+  kind: string;
+  sha: string;
+  deleted: number;
+  fingerprint: string;
+  at: string;
+};
+
+interface BackupSnapshotPayload {
+  version: 1;
+  tenant_id: string;
+  vault_id: string;
+  head_seq: number;
+  min_retained_seq: number;
+  exported_at: string;
+  heads: HeadRow[];
+  operations: OpRow[];
+}
+
+interface BackupSnapshotEnvelope {
+  checksum: string;
+  payload: BackupSnapshotPayload;
+}
+
+function parseExcluded(env: Env): string[] {
+  return (env.EXCLUDED_PREFIXES || '').split('\n').map(s => s.trim()).filter(Boolean);
+}
+
+/**
+ * Per-vault SQLite Durable Object holding authoritative heads, ordered change journal,
+ * idempotency records, device cursors/receipts, and durable indexing outbox.
+ *
+ * Durability invariants:
+ * 1. R2 revision blobs are immutable (If-None-Match: *) and SHA-256 verified on read.
+ * 2. Write-before-publish: R2 blob PUT always completes before the SQLite commit.
+ * 3. Deletions record soft tombstones only; immutable R2 revisions are never erased.
+ * 4. Every DO instance is pinned to one (tenantId, vaultId) scope.
+ */
+export class VaultCoordinator {
+  private schemaReady = false;
+  private excluded: string[];
+
+  constructor(private ctx: DurableObjectState, private env: Env) {
+    this.excluded = parseExcluded(env);
+  }
+
+  private sql() {
+    return this.ctx.storage.sql;
+  }
+
+  private ensureSchema() {
+    if (this.schemaReady) return;
+    const sql = this.sql();
+    sql.exec(`
+      CREATE TABLE IF NOT EXISTS meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS heads (
+        path TEXT PRIMARY KEY,
+        path_lower TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'note',
+        sha TEXT NOT NULL,
+        size INTEGER NOT NULL DEFAULT 0,
+        mime TEXT,
+        deleted INTEGER NOT NULL DEFAULT 0,
+        updated_seq INTEGER NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS heads_active_lower_idx
+        ON heads(kind, path_lower) WHERE deleted = 0;
+      CREATE INDEX IF NOT EXISTS heads_active_path_idx
+        ON heads(kind, deleted, path);
+      CREATE TABLE IF NOT EXISTS journal (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        op_id TEXT UNIQUE NOT NULL,
+        kind TEXT NOT NULL,
+        path TEXT NOT NULL,
+        old_path TEXT,
+        sha TEXT NOT NULL,
+        prev_sha TEXT,
+        size INTEGER NOT NULL DEFAULT 0,
+        mime TEXT,
+        deleted INTEGER NOT NULL DEFAULT 0,
+        at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS journal_path_seq_idx ON journal(path, seq);
+      CREATE TABLE IF NOT EXISTS operations (
+        op_id TEXT PRIMARY KEY,
+        seq INTEGER NOT NULL,
+        path TEXT NOT NULL,
+        old_path TEXT,
+        kind TEXT NOT NULL,
+        sha TEXT NOT NULL,
+        deleted INTEGER NOT NULL DEFAULT 0,
+        fingerprint TEXT NOT NULL,
+        at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS receipts (
+        op_id TEXT NOT NULL,
+        device_id TEXT NOT NULL,
+        sha TEXT NOT NULL,
+        status TEXT NOT NULL,
+        at TEXT NOT NULL,
+        PRIMARY KEY (op_id, device_id, status)
+      );
+      CREATE TABLE IF NOT EXISTS devices (
+        device_id TEXT PRIMARY KEY,
+        ack_seq INTEGER NOT NULL DEFAULT 0,
+        last_seen_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS index_outbox (
+        seq INTEGER PRIMARY KEY,
+        path TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        sha TEXT NOT NULL,
+        deleted INTEGER NOT NULL DEFAULT 0,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_retry_at INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT
+      );
+      CREATE INDEX IF NOT EXISTS index_outbox_retry_idx ON index_outbox(next_retry_at, seq);
+    `);
+    this.schemaReady = true;
+  }
+
+  private getMeta(key: string): string | null {
+    const rows = this.sql().exec<{ value: string }>('SELECT value FROM meta WHERE key = ?', key).toArray();
+    return rows.length ? rows[0].value : null;
+  }
+
+  private setMeta(key: string, value: string) {
+    this.sql().exec('INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)', key, value);
+  }
+
+  private pinScope(scope: VaultScope): VaultScope {
+    const clean = validateScope(scope);
+    const serialized = `${clean.tenantId}:${clean.vaultId}`;
+    const existing = this.getMeta('scope');
+    if (existing && existing !== serialized) {
+      throw new HttpError(403, 'Tenant scope mismatch for this vault instance.');
+    }
+    if (!existing) this.setMeta('scope', serialized);
+    if (this.getMeta('min_retained_seq') === null) this.setMeta('min_retained_seq', '0');
+    return clean;
+  }
+
+  private headSeq(): number {
+    const rows = this.sql().exec<{ seq: number | null }>('SELECT MAX(seq) AS seq FROM journal').toArray();
+    const maxJournal = rows[0]?.seq ?? 0;
+    const metaSeq = Number(this.getMeta('head_seq') || '0');
+    return Math.max(maxJournal, metaSeq);
+  }
+
+  private allowedNote(path: string): string {
+    notePath(path);
+    if (!included(path, this.excluded)) throw new HttpError(403, 'This path is excluded from the vault.');
+    return path;
+  }
+
+  private allowedAttachment(path: string): string {
+    attachmentPath(path);
+    if (!includedAttachment(path, this.excluded)) throw new HttpError(403, 'This attachment path is excluded from the vault.');
+    return path;
+  }
+
+  private bucket(): R2Bucket {
+    if (!this.env.VAULT_R2) throw new HttpError(503, 'R2 vault is not configured.');
+    return this.env.VAULT_R2;
+  }
+
+  private async readRevisionBlob(scope: VaultScope, sha: string): Promise<RevisionBlob> {
+    if (!VALID_SHA(sha)) throw new HttpError(400, 'Invalid revision.');
+    const bucket = this.bucket();
+    let obj = await bucket.get(r2RevisionKey(scope, sha));
+    if (!obj && isDefaultScope(scope)) {
+      obj = await bucket.get(`vault/revisions/${sha}.json`);
+    }
+    if (!obj) throw new HttpError(503, 'Missing R2 revision. Restore from backup.');
+    const value = await obj.json<RevisionBlob>();
+    if ((await digest(JSON.stringify(value))) !== sha) {
+      throw new HttpError(503, 'R2 revision failed integrity check.');
+    }
+    return value;
+  }
+
+  private async putRevisionBlob(scope: VaultScope, rev: RevisionBlob): Promise<string> {
+    const encoded = JSON.stringify(rev);
+    const sha = await digest(encoded);
+    await this.bucket().put(r2RevisionKey(scope, sha), encoded, {
+      onlyIf: new Headers({ 'If-None-Match': '*' }),
+    });
+    return sha;
+  }
+
+  private getHead(path: string, kind: 'note' | 'attachment' = 'note'): HeadRow | null {
+    const rows = this.sql()
+      .exec<HeadRow>('SELECT * FROM heads WHERE path = ? AND kind = ?', path, kind)
+      .toArray();
+    return rows.length ? rows[0] : null;
+  }
+
+  private getOperation(opId: string): OpRow | null {
+    const rows = this.sql().exec<OpRow>('SELECT * FROM operations WHERE op_id = ?', opId).toArray();
+    return rows.length ? rows[0] : null;
+  }
+
+  /**
+   * One-time backward-compatible import from legacy `vault/manifest.json` for default scope.
+   * Safe and idempotent; never modifies or deletes legacy R2 objects.
+   */
+  private async ensureMigrated(scope: VaultScope): Promise<{ migrated: boolean; imported_notes: number; imported_attachments: number }> {
+    if (!isDefaultScope(scope)) return { migrated: false, imported_notes: 0, imported_attachments: 0 };
+    if (this.getMeta('migrated_from_manifest')) {
+      return { migrated: false, imported_notes: 0, imported_attachments: 0 };
+    }
+    const existingCount = this.sql().exec<{ n: number }>('SELECT COUNT(*) AS n FROM heads').toArray()[0]?.n ?? 0;
+    if (existingCount > 0) {
+      this.setMeta('migrated_from_manifest', 'skipped_non_empty');
+      return { migrated: false, imported_notes: 0, imported_attachments: 0 };
+    }
+    const legacyObj = await this.bucket().get(LEGACY_MANIFEST_KEY);
+    if (!legacyObj) {
+      this.setMeta('migrated_from_manifest', 'none');
+      return { migrated: false, imported_notes: 0, imported_attachments: 0 };
+    }
+    const manifest = await legacyObj.json<LegacyManifest>();
+    if (!manifest || !VALID_SHA(manifest.commit) || !manifest.heads || typeof manifest.heads !== 'object') {
+      throw new HttpError(503, 'Invalid legacy R2 manifest. Restore from backup.');
+    }
+
+    const at = new Date().toISOString();
+    let importedNotes = 0;
+    let importedAttachments = 0;
+
+    this.ctx.storage.transactionSync(() => {
+      const sql = this.sql();
+      for (const [path, head] of Object.entries(manifest.heads)) {
+        const deleted = head.deleted ? 1 : 0;
+        const opId = `legacy-migrate-note-${path}`.slice(0, 100);
+        sql.exec(
+          `INSERT INTO journal(op_id, kind, path, old_path, sha, prev_sha, size, mime, deleted, at)
+           VALUES (?, ?, ?, NULL, ?, NULL, ?, NULL, ?, ?)`,
+          `${opId}-${head.sha.slice(0, 12)}`,
+          deleted ? 'delete' : 'create',
+          path,
+          head.sha,
+          head.size || 0,
+          deleted,
+          at
+        );
+        const seq = sql.exec<{ seq: number }>('SELECT last_insert_rowid() AS seq').toArray()[0].seq;
+        sql.exec(
+          `INSERT OR REPLACE INTO heads(path, path_lower, kind, sha, size, mime, deleted, updated_seq, updated_at)
+           VALUES (?, ?, 'note', ?, ?, NULL, ?, ?, ?)`,
+          path,
+          path.toLowerCase(),
+          head.sha,
+          head.size || 0,
+          deleted,
+          seq,
+          at
+        );
+        importedNotes++;
+      }
+
+      for (const [path, att] of Object.entries(manifest.attachments || {})) {
+        const deleted = att.deleted ? 1 : 0;
+        sql.exec(
+          `INSERT INTO journal(op_id, kind, path, old_path, sha, prev_sha, size, mime, deleted, at)
+           VALUES (?, ?, ?, NULL, ?, NULL, ?, ?, ?, ?)`,
+          `legacy-migrate-att-${att.sha.slice(0, 16)}-${importedAttachments}`,
+          deleted ? 'attachment_delete' : 'attachment_put',
+          path,
+          att.sha,
+          att.size || 0,
+          att.mime || null,
+          deleted,
+          att.at || at
+        );
+        const seq = sql.exec<{ seq: number }>('SELECT last_insert_rowid() AS seq').toArray()[0].seq;
+        sql.exec(
+          `INSERT OR REPLACE INTO heads(path, path_lower, kind, sha, size, mime, deleted, updated_seq, updated_at)
+           VALUES (?, ?, 'attachment', ?, ?, ?, ?, ?, ?)`,
+          path,
+          path.toLowerCase(),
+          att.sha,
+          att.size || 0,
+          att.mime || null,
+          deleted,
+          seq,
+          att.at || at
+        );
+        importedAttachments++;
+      }
+
+      for (const op of Object.values(manifest.operations || {})) {
+        const head = this.getHead(op.path, 'note');
+        sql.exec(
+          `INSERT OR IGNORE INTO operations(op_id, seq, path, old_path, kind, sha, deleted, fingerprint, at)
+           VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?)`,
+          op.id,
+          head?.updated_seq ?? 0,
+          op.path,
+          op.deleted ? 'delete' : 'write',
+          op.sha,
+          op.deleted ? 1 : 0,
+          op.fingerprint,
+          op.at
+        );
+      }
+
+      this.setMeta('head_seq', String(this.headSeq()));
+      this.setMeta('migrated_from_manifest', manifest.commit);
+    });
+
+    return { migrated: true, imported_notes: importedNotes, imported_attachments: importedAttachments };
+  }
+
+  private async mutate(scope: VaultScope, input: VaultMutationInput) {
+    this.allowedNote(input.path);
+    if (input.kind === 'rename') {
+      if (!input.old_path) throw new HttpError(400, 'Rename requires old_path.');
+      this.allowedNote(input.old_path);
+      if (input.old_path === input.path) throw new HttpError(400, 'Rename source and destination must differ.');
+    }
+    if (!VALID_OP_ID(input.op_id)) {
+      throw new HttpError(400, 'Use a unique operation ID of 16-100 letters, digits, underscores or hyphens.');
+    }
+    if (input.expected_sha !== null && !VALID_SHA(input.expected_sha)) {
+      throw new HttpError(400, 'A valid expected revision is required.');
+    }
+
+    const fingerprint = await digest(
+      JSON.stringify([input.kind, input.path, input.old_path ?? null, input.expected_sha, input.content ?? null, input.revision ?? null])
+    );
+
+    const existingOp = this.getOperation(input.op_id);
+    if (existingOp) {
+      if (existingOp.fingerprint !== fingerprint) {
+        throw new HttpError(409, 'Operation ID was already used for different parameters.');
+      }
+      return {
+        operation_id: existingOp.op_id,
+        seq: existingOp.seq,
+        path: existingOp.path,
+        old_path: existingOp.old_path,
+        sha: existingOp.sha,
+        deleted: existingOp.deleted === 1,
+        cloud_committed: true,
+        delivery: 'pending' as const,
+        replayed: true,
+      };
+    }
+
+    // Pre-validate and resolve content before Phase 1 R2 write.
+    const at = new Date().toISOString();
+    let content: string | null = null;
+    let prevSha: string | null = null;
+    let renameSourceHead: HeadRow | null = null;
+
+    if (input.kind === 'write') {
+      content = input.content ?? '';
+      validateMarkdown(content);
+      const cur = this.getHead(input.path, 'note');
+      const liveSha = cur && !cur.deleted ? cur.sha : null;
+      if (liveSha !== input.expected_sha) {
+        throw new HttpError(409, 'The note changed on another device. Read the latest revision with get_note before editing.');
+      }
+      prevSha = cur?.sha ?? null;
+    } else if (input.kind === 'append') {
+      const cur = this.getHead(input.path, 'note');
+      if (!cur || cur.deleted) throw new HttpError(404, 'Note not found.');
+      if (cur.sha !== input.expected_sha) {
+        throw new HttpError(409, 'The note changed on another device or in an earlier step. Read the latest revision with get_note before appending with a fresh operation_id.');
+      }
+      const prevRev = await this.readRevisionBlob(scope, cur.sha);
+      if (prevRev.content === null) throw new HttpError(404, 'Note was deleted.');
+      content = prevRev.content + (input.content ?? '');
+      validateMarkdown(content);
+      prevSha = cur.sha;
+    } else if (input.kind === 'delete') {
+      if (input.expected_sha === null) throw new HttpError(400, 'Deletion requires the current expected_sha.');
+      const cur = this.getHead(input.path, 'note');
+      if (!cur || cur.deleted || cur.sha !== input.expected_sha) {
+        throw new HttpError(409, 'The note changed on another device. Read the latest revision with get_note before deleting.');
+      }
+      content = null;
+      prevSha = cur.sha;
+    } else if (input.kind === 'restore') {
+      if (!input.revision || !VALID_SHA(input.revision)) throw new HttpError(400, 'A valid target revision SHA is required.');
+      const cur = this.getHead(input.path, 'note');
+      const liveSha = cur && !cur.deleted ? cur.sha : null;
+      if (liveSha !== input.expected_sha) {
+        throw new HttpError(409, 'The note changed on another device. Read the latest revision with get_note before restoring.');
+      }
+      let cursorSha: string | null = cur?.sha ?? null;
+      let restoredContent: string | null = null;
+      for (let count = 0; cursorSha && count < 100; count++) {
+        const rev = await this.readRevisionBlob(scope, cursorSha);
+        if (rev.path !== input.path) throw new HttpError(503, 'Invalid history chain.');
+        if (cursorSha === input.revision && rev.content !== null) {
+          restoredContent = rev.content;
+          break;
+        }
+        cursorSha = rev.previous;
+      }
+      if (restoredContent === null) {
+        throw new HttpError(404, 'Revision is not among the 100 most recent committed, recoverable versions of this note.');
+      }
+      validateMarkdown(restoredContent);
+      content = restoredContent;
+      prevSha = cur?.sha ?? null;
+    } else if (input.kind === 'rename') {
+      if (input.expected_sha === null) throw new HttpError(400, 'Rename requires the current expected_sha of old_path.');
+      renameSourceHead = this.getHead(input.old_path!, 'note');
+      if (!renameSourceHead || renameSourceHead.deleted || renameSourceHead.sha !== input.expected_sha) {
+        throw new HttpError(409, 'The source note changed on another device. Refresh before renaming.');
+      }
+      const prevRev = await this.readRevisionBlob(scope, renameSourceHead.sha);
+      if (prevRev.content === null) throw new HttpError(404, 'Source note was deleted.');
+      content = input.content !== undefined ? input.content : prevRev.content;
+      validateMarkdown(content);
+      prevSha = renameSourceHead.sha;
+    }
+
+    // Phase 1: Write immutable R2 revision object(s) BEFORE mutating DO SQLite.
+    const newRev: RevisionBlob = { path: input.path, content, previous: prevSha, at };
+    const newSha = await this.putRevisionBlob(scope, newRev);
+    let oldTombstoneSha: string | null = null;
+    if (input.kind === 'rename' && renameSourceHead) {
+      const tombRev: RevisionBlob = { path: input.old_path!, content: null, previous: renameSourceHead.sha, at };
+      oldTombstoneSha = await this.putRevisionBlob(scope, tombRev);
+    }
+
+    const size = content === null ? 0 : new TextEncoder().encode(content).length;
+    const deletedFlag = content === null ? 1 : 0;
+
+    // Phase 2: Atomic SQLite transaction in DO (re-validating expected_sha and collisions).
+    const committed = this.ctx.storage.transactionSync(() => {
+      const sql = this.sql();
+      const raceOp = this.getOperation(input.op_id);
+      if (raceOp) {
+        if (raceOp.fingerprint !== fingerprint) {
+          throw new HttpError(409, 'Operation ID was already used for different parameters.');
+        }
+        return {
+          operation_id: raceOp.op_id,
+          seq: raceOp.seq,
+          path: raceOp.path,
+          old_path: raceOp.old_path,
+          sha: raceOp.sha,
+          deleted: raceOp.deleted === 1,
+          cloud_committed: true,
+          delivery: 'pending' as const,
+          replayed: true,
+        };
+      }
+
+      if (input.kind === 'rename') {
+        const src = this.getHead(input.old_path!, 'note');
+        if (!src || src.deleted || src.sha !== input.expected_sha) {
+          throw new HttpError(409, 'The source note changed on another device. Refresh before renaming.');
+        }
+        const dst = this.getHead(input.path, 'note');
+        if (dst && !dst.deleted) {
+          throw new HttpError(409, 'A note already exists at the destination path.');
+        }
+        // Check case-insensitive collision excluding old_path (allows case-only rename alpha.md -> Alpha.md).
+        const collision = sql
+          .exec<{ path: string }>(
+            `SELECT path FROM heads WHERE kind = 'note' AND deleted = 0 AND path_lower = ? AND path != ?`,
+            input.path.toLowerCase(),
+            input.old_path!
+          )
+          .toArray();
+        if (collision.length) {
+          throw new HttpError(409, 'A note with this filename already exists (ignoring case).');
+        }
+      } else {
+        const cur = this.getHead(input.path, 'note');
+        const liveSha = cur && !cur.deleted ? cur.sha : null;
+        if (liveSha !== input.expected_sha) {
+          throw new HttpError(409, 'The note changed on another device. Read the latest revision with get_note before editing.');
+        }
+        if (deletedFlag === 0) {
+          const collision = sql
+            .exec<{ path: string }>(
+              `SELECT path FROM heads WHERE kind = 'note' AND deleted = 0 AND path_lower = ? AND path != ?`,
+              input.path.toLowerCase(),
+              input.path
+            )
+            .toArray();
+          if (collision.length) {
+            throw new HttpError(409, 'A note with this filename already exists (ignoring case).');
+          }
+        }
+      }
+
+      const journalKind = input.kind === 'write' ? (input.expected_sha === null ? 'create' : 'edit') : input.kind;
+      sql.exec(
+        `INSERT INTO journal(op_id, kind, path, old_path, sha, prev_sha, size, mime, deleted, at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+        input.op_id,
+        journalKind,
+        input.path,
+        input.old_path ?? null,
+        newSha,
+        prevSha,
+        size,
+        deletedFlag,
+        at
+      );
+      const seq = sql.exec<{ seq: number }>('SELECT last_insert_rowid() AS seq').toArray()[0].seq;
+
+      if (input.kind === 'rename') {
+        // Tombstone old_path first so case-only rename satisfies the unique index on active path_lower.
+        sql.exec(
+          `INSERT OR REPLACE INTO heads(path, path_lower, kind, sha, size, mime, deleted, updated_seq, updated_at)
+           VALUES (?, ?, 'note', ?, 0, NULL, 1, ?, ?)`,
+          input.old_path!,
+          input.old_path!.toLowerCase(),
+          oldTombstoneSha!,
+          seq,
+          at
+        );
+        sql.exec(
+          `INSERT OR REPLACE INTO heads(path, path_lower, kind, sha, size, mime, deleted, updated_seq, updated_at)
+           VALUES (?, ?, 'note', ?, ?, NULL, 0, ?, ?)`,
+          input.path,
+          input.path.toLowerCase(),
+          newSha,
+          size,
+          seq,
+          at
+        );
+        // Enqueue destination indexing; caller/indexer also retires old_path when path != old_path.
+        sql.exec(
+          `INSERT OR REPLACE INTO index_outbox(seq, path, kind, sha, deleted, attempts, next_retry_at, last_error)
+           VALUES (?, ?, 'note', ?, 0, 0, 0, NULL)`,
+          seq,
+          input.path,
+          newSha
+        );
+      } else {
+        sql.exec(
+          `INSERT OR REPLACE INTO heads(path, path_lower, kind, sha, size, mime, deleted, updated_seq, updated_at)
+           VALUES (?, ?, 'note', ?, ?, NULL, ?, ?, ?)`,
+          input.path,
+          input.path.toLowerCase(),
+          newSha,
+          size,
+          deletedFlag,
+          seq,
+          at
+        );
+        sql.exec(
+          `INSERT OR REPLACE INTO index_outbox(seq, path, kind, sha, deleted, attempts, next_retry_at, last_error)
+           VALUES (?, ?, 'note', ?, ?, 0, 0, NULL)`,
+          seq,
+          input.path,
+          newSha,
+          deletedFlag
+        );
+      }
+
+      sql.exec(
+        `INSERT INTO operations(op_id, seq, path, old_path, kind, sha, deleted, fingerprint, at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        input.op_id,
+        seq,
+        input.path,
+        input.old_path ?? null,
+        journalKind,
+        newSha,
+        deletedFlag,
+        fingerprint,
+        at
+      );
+
+      this.setMeta('head_seq', String(seq));
+      return {
+        operation_id: input.op_id,
+        seq,
+        path: input.path,
+        old_path: input.old_path ?? null,
+        sha: newSha,
+        deleted: deletedFlag === 1,
+        cloud_committed: true,
+        delivery: 'pending' as const,
+      };
+    });
+
+    return committed;
+  }
+
+  private async readNote(scope: VaultScope, path: string) {
+    this.allowedNote(path);
+    const head = this.getHead(path, 'note');
+    if (!head || head.deleted) throw new HttpError(404, 'Note not found.');
+    const rev = await this.readRevisionBlob(scope, head.sha);
+    if (rev.content === null) throw new HttpError(404, 'Note was deleted.');
+    validateMarkdown(rev.content);
+    return { path, sha: head.sha, content: rev.content, seq: head.updated_seq, commit: String(this.headSeq()) };
+  }
+
+  private delta(cursor: number, limit = 200) {
+    const safeLimit = Math.max(1, Math.min(500, Math.floor(limit || 200)));
+    const minRetained = Number(this.getMeta('min_retained_seq') || '0');
+    const headSeq = this.headSeq();
+    if (cursor < minRetained) {
+      return {
+        expired: true as const,
+        code: 'cursor_expired',
+        min_cursor: minRetained,
+        head_seq: headSeq,
+      };
+    }
+    const rows = this.sql()
+      .exec<{
+        seq: number;
+        op_id: string;
+        kind: string;
+        path: string;
+        old_path: string | null;
+        sha: string;
+        prev_sha: string | null;
+        size: number;
+        mime: string | null;
+        deleted: number;
+        at: string;
+      }>('SELECT * FROM journal WHERE seq > ? ORDER BY seq ASC LIMIT ?', cursor, safeLimit + 1)
+      .toArray();
+    const hasMore = rows.length > safeLimit;
+    const page = rows.slice(0, safeLimit).filter(r => included(r.path, this.excluded) || includedAttachment(r.path, this.excluded));
+    const lastSeq = rows.length ? rows[Math.min(rows.length, safeLimit) - 1].seq : cursor;
+    const events: JournalEvent[] = page.map(r => ({
+      seq: r.seq,
+      op_id: r.op_id,
+      kind: r.kind,
+      path: r.path,
+      old_path: r.old_path,
+      sha: r.sha,
+      prev_sha: r.prev_sha,
+      size: r.size,
+      mime: r.mime,
+      deleted: r.deleted === 1,
+      at: r.at,
+    }));
+    return {
+      expired: false as const,
+      events,
+      next_cursor: lastSeq,
+      has_more: hasMore,
+      head_seq: headSeq,
+    };
+  }
+
+  private snapshotPage(afterPath = '', limit = 500, requestedSeq?: number) {
+    const safeLimit = Math.max(1, Math.min(1000, Math.floor(limit || 500)));
+    const snapshotSeq = requestedSeq !== undefined && requestedSeq >= 0 ? requestedSeq : this.headSeq();
+    const rows = this.sql()
+      .exec<HeadRow>(
+        `SELECT * FROM heads WHERE kind = 'note' AND deleted = 0 AND path > ? ORDER BY path ASC LIMIT ?`,
+        afterPath,
+        safeLimit + 1
+      )
+      .toArray();
+    const hasMore = rows.length > safeLimit;
+    const page = rows.slice(0, safeLimit).filter(r => included(r.path, this.excluded));
+    const notes: RemoteNote[] = page.map(r => ({ path: r.path, sha: r.sha, size: r.size }));
+    const nextAfter = hasMore ? rows[safeLimit - 1].path : null;
+    return { snapshot_seq: snapshotSeq, notes, next_after: nextAfter, has_more: hasMore };
+  }
+
+  private compactJournal(retainDays = 30, retainEvents = 50000, nowMs = Date.now()) {
+    const headSeq = this.headSeq();
+    const cutoffIso = new Date(nowMs - retainDays * 86400 * 1000).toISOString();
+    const keepFromSeq = Math.max(0, headSeq - retainEvents);
+
+    // Never compact above the oldest recently-active device cursor unless past the retention window.
+    const activeDevices = this.sql()
+      .exec<{ ack_seq: number }>('SELECT ack_seq FROM devices WHERE last_seen_at >= ?', cutoffIso)
+      .toArray();
+    const minActiveDeviceSeq = activeDevices.length
+      ? Math.min(...activeDevices.map(d => d.ack_seq))
+      : keepFromSeq;
+
+    const maxCompactSeq = Math.min(keepFromSeq, minActiveDeviceSeq);
+    if (maxCompactSeq <= 0) return { compacted: 0, min_retained_seq: Number(this.getMeta('min_retained_seq') || '0') };
+
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.sql();
+      const victims = sql
+        .exec<{ max_seq: number | null; count: number }>(
+          'SELECT MAX(seq) AS max_seq, COUNT(*) AS count FROM journal WHERE seq <= ? AND at < ?',
+          maxCompactSeq,
+          cutoffIso
+        )
+        .toArray()[0];
+      if (!victims || !victims.count || !victims.max_seq) {
+        return { compacted: 0, min_retained_seq: Number(this.getMeta('min_retained_seq') || '0') };
+      }
+      sql.exec('DELETE FROM journal WHERE seq <= ?', victims.max_seq);
+      const prevMin = Number(this.getMeta('min_retained_seq') || '0');
+      const nextMin = Math.max(prevMin, victims.max_seq);
+      this.setMeta('min_retained_seq', String(nextMin));
+      return { compacted: victims.count, min_retained_seq: nextMin };
+    });
+  }
+
+  private acknowledgeReceipt(opId: string, deviceId: string, sha: string, status: 'applied' | 'conflict', ackSeq?: number) {
+    if (!VALID_OP_ID(opId) || !VALID_OP_ID(deviceId) || !VALID_SHA(sha)) {
+      throw new HttpError(400, 'Invalid delivery receipt.');
+    }
+    const op = this.getOperation(opId);
+    if (!op) throw new HttpError(404, 'Operation not found.');
+    this.allowedNote(op.path);
+    if (op.sha !== sha) throw new HttpError(409, 'Receipt revision does not match the operation.');
+    const at = new Date().toISOString();
+    this.ctx.storage.transactionSync(() => {
+      const sql = this.sql();
+      sql.exec(
+        `INSERT OR IGNORE INTO receipts(op_id, device_id, sha, status, at) VALUES (?, ?, ?, ?, ?)`,
+        opId,
+        deviceId,
+        sha,
+        status,
+        at
+      );
+      if (ackSeq !== undefined && ackSeq >= 0) {
+        sql.exec(
+          `INSERT INTO devices(device_id, ack_seq, last_seen_at) VALUES (?, ?, ?)
+           ON CONFLICT(device_id) DO UPDATE SET ack_seq = MAX(ack_seq, excluded.ack_seq), last_seen_at = excluded.last_seen_at`,
+          deviceId,
+          ackSeq,
+          at
+        );
+      }
+    });
+    return { acknowledged: true };
+  }
+
+  private operationStatus(opId: string) {
+    if (!VALID_OP_ID(opId)) throw new HttpError(400, 'Invalid operation ID.');
+    const op = this.getOperation(opId);
+    if (!op) throw new HttpError(404, 'Operation not found.');
+    this.allowedNote(op.path);
+    const head = this.getHead(op.path, 'note');
+    const current = head?.sha === op.sha;
+    const rows = this.sql()
+      .exec<{ device_id: string; status: string }>('SELECT device_id, status FROM receipts WHERE op_id = ?', opId)
+      .toArray();
+    const applied = new Set<string>();
+    const conflicts = new Set<string>();
+    for (const r of rows) {
+      if (r.status === 'applied') applied.add(r.device_id);
+      if (r.status === 'conflict') conflicts.add(r.device_id);
+    }
+    const conflictDevices = [...conflicts].filter(d => !applied.has(d));
+    return {
+      id: op.op_id,
+      seq: op.seq,
+      path: op.path,
+      sha: op.sha,
+      deleted: op.deleted === 1,
+      at: op.at,
+      cloud_committed: true,
+      current,
+      delivery: !current ? 'superseded' : conflictDevices.length ? 'conflict' : applied.size ? 'acknowledged' : 'pending',
+      applied_devices: [...applied],
+      conflict_devices: conflictDevices,
+    };
+  }
+
+  private async exportSnapshotToR2(scope: VaultScope) {
+    const exportedAt = new Date().toISOString();
+    const headSeq = this.headSeq();
+    const minRetained = Number(this.getMeta('min_retained_seq') || '0');
+    const heads = this.sql().exec<HeadRow>('SELECT * FROM heads ORDER BY kind ASC, path ASC').toArray();
+    const operations = this.sql().exec<OpRow>('SELECT * FROM operations ORDER BY seq ASC').toArray();
+    const payload: BackupSnapshotPayload = {
+      version: 1,
+      tenant_id: scope.tenantId,
+      vault_id: scope.vaultId,
+      head_seq: headSeq,
+      min_retained_seq: minRetained,
+      exported_at: exportedAt,
+      heads,
+      operations,
+    };
+    const checksum = await digest(JSON.stringify(payload));
+    const envelope: BackupSnapshotEnvelope = { checksum, payload };
+    const key = r2BackupKey(scope, headSeq, exportedAt);
+    await this.bucket().put(key, JSON.stringify(envelope), {
+      onlyIf: new Headers({ 'If-None-Match': '*' }),
+    });
+    return { key, checksum, head_seq: headSeq, heads_count: heads.length, operations_count: operations.length };
+  }
+
+  private async rebuildFromR2Snapshot(scope: VaultScope, key: string) {
+    const expectedPrefix = `${r2Prefix(scope)}/backups/`;
+    if (!key.startsWith(expectedPrefix)) {
+      throw new HttpError(403, 'Snapshot key does not belong to this tenant/vault.');
+    }
+    const obj = await this.bucket().get(key);
+    if (!obj) throw new HttpError(404, 'Backup snapshot not found in R2.');
+    const envelope = await obj.json<BackupSnapshotEnvelope>();
+    if (!envelope?.payload || !VALID_SHA(envelope.checksum)) {
+      throw new HttpError(503, 'Invalid backup snapshot format.');
+    }
+    if ((await digest(JSON.stringify(envelope.payload))) !== envelope.checksum) {
+      throw new HttpError(503, 'Backup snapshot failed SHA-256 integrity check.');
+    }
+    const p = envelope.payload;
+    if (p.tenant_id !== scope.tenantId || p.vault_id !== scope.vaultId) {
+      throw new HttpError(403, 'Backup snapshot belongs to a different tenant or vault.');
+    }
+
+    // Verify all active note heads exist and pass SHA-256 verification in R2 before replacing DO state.
+    for (const head of p.heads) {
+      if (head.kind === 'note' && head.deleted === 0) {
+        await this.readRevisionBlob(scope, head.sha);
+      }
+    }
+
+    this.ctx.storage.transactionSync(() => {
+      const sql = this.sql();
+      sql.exec('DELETE FROM heads');
+      sql.exec('DELETE FROM journal');
+      sql.exec('DELETE FROM operations');
+      sql.exec('DELETE FROM index_outbox');
+      for (const h of p.heads) {
+        sql.exec(
+          `INSERT INTO heads(path, path_lower, kind, sha, size, mime, deleted, updated_seq, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          h.path,
+          h.path_lower,
+          h.kind,
+          h.sha,
+          h.size,
+          h.mime,
+          h.deleted,
+          h.updated_seq,
+          h.updated_at
+        );
+        if (h.deleted === 0) {
+          sql.exec(
+            `INSERT OR REPLACE INTO index_outbox(seq, path, kind, sha, deleted, attempts, next_retry_at, last_error)
+             VALUES (?, ?, ?, ?, 0, 0, 0, NULL)`,
+            h.updated_seq,
+            h.path,
+            h.kind,
+            h.sha
+          );
+        }
+      }
+      for (const op of p.operations) {
+        sql.exec(
+          `INSERT INTO operations(op_id, seq, path, old_path, kind, sha, deleted, fingerprint, at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          op.op_id,
+          op.seq,
+          op.path,
+          op.old_path,
+          op.kind,
+          op.sha,
+          op.deleted,
+          op.fingerprint,
+          op.at
+        );
+      }
+      // Advance SQLite sequence so future journal inserts strictly exceed restored head_seq.
+      sql.exec(`INSERT OR REPLACE INTO sqlite_sequence(name, seq) VALUES ('journal', ?)`, p.head_seq);
+      this.setMeta('head_seq', String(p.head_seq));
+      this.setMeta('min_retained_seq', String(p.head_seq));
+      this.setMeta('migrated_from_manifest', `rebuilt:${envelope.checksum.slice(0, 16)}`);
+    });
+
+    return { rebuilt: true, head_seq: p.head_seq, heads_count: p.heads.length, operations_count: p.operations.length };
+  }
+
+  private async writeAttachment(
+    scope: VaultScope,
+    opId: string,
+    path: string,
+    bytes: Uint8Array,
+    mime: string | null,
+    expectedSha: string | null
+  ): Promise<RemoteAttachment & { seq: number; operation_id: string }> {
+    this.allowedAttachment(path);
+    if (!VALID_OP_ID(opId)) throw new HttpError(400, 'Invalid operation ID.');
+    if (bytes.byteLength > MAX_ATTACHMENT_BYTES) throw new HttpError(413, 'Attachments must be at most 10 MiB.');
+    if (expectedSha !== null && !VALID_SHA(expectedSha)) throw new HttpError(400, 'Invalid expected attachment SHA.');
+    const meta = attachmentMeta(path)!;
+    const contentType = mime?.split(';')[0].trim() || meta.mime;
+    const sha = await digestBytes(bytes);
+    const at = new Date().toISOString();
+    const fingerprint = await digest(JSON.stringify(['attachment_put', path, expectedSha, sha, contentType]));
+
+    const existing = this.getOperation(opId);
+    if (existing) {
+      if (existing.fingerprint !== fingerprint) throw new HttpError(409, 'Operation ID already used for different parameters.');
+      return { path, sha: existing.sha, size: bytes.byteLength, type: meta.type, mime: contentType, seq: existing.seq, operation_id: opId };
+    }
+
+    await this.bucket().put(r2AttachmentKey(scope, sha), bytes, {
+      onlyIf: new Headers({ 'If-None-Match': '*' }),
+      httpMetadata: { contentType },
+    });
+
+    const seq = this.ctx.storage.transactionSync(() => {
+      const sql = this.sql();
+      const cur = this.getHead(path, 'attachment');
+      const liveSha = cur && !cur.deleted ? cur.sha : null;
+      if (liveSha !== expectedSha) throw new HttpError(409, 'The attachment changed on another device.');
+      sql.exec(
+        `INSERT INTO journal(op_id, kind, path, old_path, sha, prev_sha, size, mime, deleted, at)
+         VALUES (?, 'attachment_put', ?, NULL, ?, ?, ?, ?, 0, ?)`,
+        opId,
+        path,
+        sha,
+        cur?.sha ?? null,
+        bytes.byteLength,
+        contentType,
+        at
+      );
+      const nextSeq = sql.exec<{ seq: number }>('SELECT last_insert_rowid() AS seq').toArray()[0].seq;
+      sql.exec(
+        `INSERT OR REPLACE INTO heads(path, path_lower, kind, sha, size, mime, deleted, updated_seq, updated_at)
+         VALUES (?, ?, 'attachment', ?, ?, ?, 0, ?, ?)`,
+        path,
+        path.toLowerCase(),
+        sha,
+        bytes.byteLength,
+        contentType,
+        nextSeq,
+        at
+      );
+      sql.exec(
+        `INSERT INTO operations(op_id, seq, path, old_path, kind, sha, deleted, fingerprint, at)
+         VALUES (?, ?, ?, NULL, 'attachment_put', ?, 0, ?, ?)`,
+        opId,
+        nextSeq,
+        path,
+        sha,
+        fingerprint,
+        at
+      );
+      sql.exec(
+        `INSERT OR REPLACE INTO index_outbox(seq, path, kind, sha, deleted, attempts, next_retry_at, last_error)
+         VALUES (?, ?, 'attachment', ?, 0, 0, 0, NULL)`,
+        nextSeq,
+        path,
+        sha
+      );
+      this.setMeta('head_seq', String(nextSeq));
+      return nextSeq;
+    });
+
+    return { path, sha, size: bytes.byteLength, type: meta.type, mime: contentType, seq, operation_id: opId };
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    try {
+      this.ensureSchema();
+      const url = new URL(request.url);
+      const scope = this.pinScope({
+        tenantId: request.headers.get('X-Tenant-Id') || 'default',
+        vaultId: request.headers.get('X-Vault-Id') || 'default',
+      });
+
+      if (url.pathname === '/migrate' && request.method === 'POST') {
+        return Response.json(await this.ensureMigrated(scope));
+      }
+
+      // Ensure legacy manifest is imported transparently for default scope before serving requests.
+      if (url.pathname !== '/rebuild-snapshot') {
+        await this.ensureMigrated(scope);
+      }
+
+      if (url.pathname === '/mutate' && request.method === 'POST') {
+        const body = (await request.json()) as VaultMutationInput;
+        return Response.json(await this.mutate(scope, body));
+      }
+      if (url.pathname === '/read' && request.method === 'GET') {
+        return Response.json(await this.readNote(scope, url.searchParams.get('path') || ''));
+      }
+      if (url.pathname === '/delta' && request.method === 'GET') {
+        const cursor = Number(url.searchParams.get('cursor') || '0');
+        const limit = Number(url.searchParams.get('limit') || '200');
+        const res = this.delta(cursor, limit);
+        if (res.expired) return Response.json(res, { status: 410 });
+        return Response.json(res);
+      }
+      if (url.pathname === '/snapshot' && request.method === 'GET') {
+        const after = url.searchParams.get('after_path') || '';
+        const limit = Number(url.searchParams.get('limit') || '500');
+        const seqParam = url.searchParams.get('snapshot_seq');
+        const reqSeq = seqParam !== null ? Number(seqParam) : undefined;
+        return Response.json(this.snapshotPage(after, limit, reqSeq));
+      }
+      if (url.pathname === '/compact' && request.method === 'POST') {
+        const body = (await request.json().catch(() => ({}))) as { retain_days?: number; retain_events?: number; now_ms?: number };
+        return Response.json(this.compactJournal(body.retain_days, body.retain_events, body.now_ms));
+      }
+      if (url.pathname === '/ack' && request.method === 'POST') {
+        const body = (await request.json()) as { operation_id: string; device_id: string; sha: string; status: 'applied' | 'conflict'; ack_seq?: number };
+        return Response.json(this.acknowledgeReceipt(body.operation_id, body.device_id, body.sha, body.status, body.ack_seq));
+      }
+      if (url.pathname === '/status' && request.method === 'GET') {
+        return Response.json(this.operationStatus(url.searchParams.get('operation_id') || ''));
+      }
+      if (url.pathname === '/export-snapshot' && request.method === 'POST') {
+        return Response.json(await this.exportSnapshotToR2(scope));
+      }
+      if (url.pathname === '/rebuild-snapshot' && request.method === 'POST') {
+        const body = (await request.json()) as { key: string };
+        return Response.json(await this.rebuildFromR2Snapshot(scope, body.key));
+      }
+      if (url.pathname === '/outbox' && request.method === 'GET') {
+        const limit = Math.max(1, Math.min(100, Number(url.searchParams.get('limit') || '16')));
+        const now = Date.now();
+        const rows = this.sql()
+          .exec('SELECT * FROM index_outbox WHERE next_retry_at <= ? ORDER BY seq ASC LIMIT ?', now, limit)
+          .toArray();
+        return Response.json({ items: rows });
+      }
+      if (url.pathname === '/stats' && request.method === 'GET') {
+        const activeNotes = this.sql().exec<{ n: number }>(`SELECT COUNT(*) AS n FROM heads WHERE kind = 'note' AND deleted = 0`).toArray()[0]?.n ?? 0;
+        const journalCount = this.sql().exec<{ n: number }>('SELECT COUNT(*) AS n FROM journal').toArray()[0]?.n ?? 0;
+        const outboxCount = this.sql().exec<{ n: number }>('SELECT COUNT(*) AS n FROM index_outbox').toArray()[0]?.n ?? 0;
+        return Response.json({
+          scope,
+          head_seq: this.headSeq(),
+          min_retained_seq: Number(this.getMeta('min_retained_seq') || '0'),
+          active_notes: activeNotes,
+          journal_entries: journalCount,
+          outbox_pending: outboxCount,
+        });
+      }
+      if (url.pathname === '/attachment' && request.method === 'PUT') {
+        const attPath = url.searchParams.get('path') || '';
+        const opId = request.headers.get('X-Operation-Id') || '';
+        const expected = request.headers.get('X-Expected-Sha')?.trim() || null;
+        const bytes = new Uint8Array(await request.arrayBuffer());
+        return Response.json(await this.writeAttachment(scope, opId, attPath, bytes, request.headers.get('Content-Type'), expected));
+      }
+
+      return Response.json({ error: 'Not found.' }, { status: 404 });
+    } catch (e) {
+      const status = e instanceof HttpError ? e.status : 500;
+      const message = e instanceof HttpError ? e.message : 'Vault coordinator error.';
+      return Response.json({ error: message }, { status });
+    }
+  }
+}

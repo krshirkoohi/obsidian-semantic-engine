@@ -10,6 +10,7 @@ import { searchNotes, searchSchema } from './search';
 import { handleSetupRoute, handleSupportDiagnostics, resolveRuntimeEnv } from './setup';
 import type { Env } from './types';
 export { MirrorCoordinator } from './mirror';
+export { VaultCoordinator } from './vault-do';
 async function routes(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   const url = new URL(request.url), path = url.pathname;
   if (path === '/authorize') return authorise(request,env);

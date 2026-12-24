@@ -39,6 +39,10 @@
       {
         "name": "MIRROR",
         "class_name": "MirrorCoordinator"
+      },
+      {
+        "name": "VAULT",
+        "class_name": "VaultCoordinator"
       }
     ]
   },
@@ -47,6 +51,12 @@
       "tag": "v1",
       "new_sqlite_classes": [
         "MirrorCoordinator"
+      ]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": [
+        "VaultCoordinator"
       ]
     }
   ],
