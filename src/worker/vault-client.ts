@@ -264,6 +264,14 @@ export class DurableVaultClient implements TrackedR2Vault {
   }
 
   async failOutbox(seq: number, error: string) {
-    return this.json<{ attempts: number; next_retry_at: number }>('/outbox/fail', 'POST', { seq, error });
+    return this.json<{ attempts: number; dead_lettered: boolean; next_retry_at: number }>('/outbox/fail', 'POST', { seq, error });
+  }
+
+  async runMaintenance(force = false, nowMs?: number) {
+    return this.json<{ ran_backup: boolean; backup: { key: string; checksum: string; head_seq: number } | null; compacted: { compacted: number; min_retained_seq: number } }>(
+      '/maintenance',
+      'POST',
+      { force, ...(nowMs !== undefined ? { now_ms: nowMs } : {}) }
+    );
   }
 }

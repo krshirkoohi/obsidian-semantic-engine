@@ -198,5 +198,8 @@ export default {
     if (!runtime.configured) return;
     requestSync(runtime.env, ctx);
     ctx.waitUntil(runtime.env.DB.prepare('DELETE FROM rate_limits WHERE expires<?').bind(Date.now()).run());
+    if (runtime.env.STORAGE_BACKEND === 'r2' && runtime.env.VAULT_ENGINE === 'do' && runtime.env.VAULT) {
+      ctx.waitUntil(new DurableVaultClient(runtime.env).runMaintenance().catch(() => console.warn('Daily backup/compaction maintenance skipped.')));
+    }
   },
 } satisfies ExportedHandler<Env>;

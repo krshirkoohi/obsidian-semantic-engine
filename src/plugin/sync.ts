@@ -2,6 +2,7 @@ import { CONFLICT_FOLDER, digest, HttpError, included, type BaseNote, type NoteC
 export interface LocalVault {
   paths(): Promise<string[]>;
   read(path: string): Promise<string | null>;
+  stat?(path: string): Promise<{ mtime: number; size: number } | null>;
   replace(path: string, content: string, expected: string | null): Promise<void>;
   trash(path: string, expected: string): Promise<void>;
   conflict(path: string, remote: string, sha: string): Promise<void>;
@@ -254,7 +255,8 @@ export async function syncVaultDelta(
       }
       const fresh = await remote.read(path);
       await local.replace(path, fresh.content, null);
-      state.files[path] = { sha: fresh.sha, hash: await digest(fresh.content) };
+      const st = local.stat ? await local.stat(path) : null;
+      state.files[path] = { sha: fresh.sha, hash: await digest(fresh.content), ...(st ? { mtime: st.mtime, size: st.size } : {}) };
       delete state.conflicts[path];
       pulled++;
       return;
@@ -262,13 +264,15 @@ export async function syncVaultDelta(
     const fresh = await remote.read(path);
     const remoteHash = await digest(fresh.content);
     if (localHash === remoteHash) {
-      state.files[path] = { sha: fresh.sha, hash: remoteHash };
+      const st = local.stat ? await local.stat(path) : null;
+      state.files[path] = { sha: fresh.sha, hash: remoteHash, ...(st ? { mtime: st.mtime, size: st.size } : {}) };
       delete state.conflicts[path];
       return;
     }
     if (base && localHash === base.hash) {
       await local.replace(path, fresh.content, text);
-      state.files[path] = { sha: fresh.sha, hash: remoteHash };
+      const st = local.stat ? await local.stat(path) : null;
+      state.files[path] = { sha: fresh.sha, hash: remoteHash, ...(st ? { mtime: st.mtime, size: st.size } : {}) };
       delete state.conflicts[path];
       pulled++;
       return;
@@ -364,6 +368,7 @@ export async function syncVaultDelta(
   }
 
   // Step 2: Periodic safety scan for local edits made while Obsidian was closed.
+  // Uses in-memory mtime/size stat fast-path when available to avoid full-vault disk hashing.
   const now = Date.now();
   const needFullScan = opts.forceReconcile || !state.lastFullReconcileAt || now - state.lastFullReconcileAt > FULL_RECONCILE_INTERVAL_MS;
   if (needFullScan) {
@@ -374,6 +379,10 @@ export async function syncVaultDelta(
       if (!base) {
         if (!state.dirty.includes(p)) state.dirty.push(p);
       } else {
+        if (local.stat && base.mtime !== undefined && base.size !== undefined) {
+          const st = await local.stat(p);
+          if (st && st.mtime === base.mtime && st.size === base.size) continue;
+        }
         const text = await local.read(p);
         if (text !== null && (await digest(text)) !== base.hash && !state.dirty.includes(p)) {
           state.dirty.push(p);
@@ -455,19 +464,29 @@ export async function syncVaultDelta(
 
   for (let i = 0; i < pendingOps.length; i += maxPushBatch) {
     const slice = pendingOps.slice(i, i + maxPushBatch);
-    const res = await remote.push(slice.map(s => s.op));
+    let res: { head_seq: number; results: DeltaPushResult[] };
+    try {
+      res = await remote.push(slice.map(s => s.op));
+    } catch {
+      // Back off immediately on transient/429 network errors instead of hammering Cloudflare.
+      for (const rem of pendingOps.slice(i)) transient.push(rem.op.path);
+      await checkpoint();
+      break;
+    }
+    let hitRateLimit = false;
     for (let j = 0; j < slice.length; j++) {
       const { op, hash } = slice[j];
       const item = res.results[j];
       if (!item) continue;
       if (item.ok && item.sha) {
+        const st = op.kind !== 'delete' && local.stat ? await local.stat(op.path) : null;
         if (op.kind === 'rename' && op.old_path) {
           delete state.files[op.old_path];
           delete state.conflicts[op.old_path];
           delete state.pendingRenames[op.path];
           state.deleted = state.deleted.filter(p => p !== op.old_path);
           state.dirty = state.dirty.filter(p => p !== op.path);
-          state.files[op.path] = { sha: item.sha, hash: hash! };
+          state.files[op.path] = { sha: item.sha, hash: hash!, ...(st ? { mtime: st.mtime, size: st.size } : {}) };
           pushed++;
         } else if (op.kind === 'delete') {
           delete state.files[op.path];
@@ -475,7 +494,7 @@ export async function syncVaultDelta(
           state.deleted = state.deleted.filter(p => p !== op.path);
           deleted++;
         } else {
-          state.files[op.path] = { sha: item.sha, hash: hash! };
+          state.files[op.path] = { sha: item.sha, hash: hash!, ...(st ? { mtime: st.mtime, size: st.size } : {}) };
           delete state.conflicts[op.path];
           state.dirty = state.dirty.filter(p => p !== op.path);
           pushed++;
@@ -486,9 +505,14 @@ export async function syncVaultDelta(
         state.conflicts[op.path] = item.error || 'Sync conflict; local changes kept safely.';
       } else {
         transient.push(op.path);
+        if (item.status === 429 || item.status >= 500) hitRateLimit = true;
       }
     }
     await checkpoint();
+    if (hitRateLimit) {
+      for (const rem of pendingOps.slice(i + maxPushBatch)) transient.push(rem.op.path);
+      break;
+    }
   }
 
   if (state.cursor !== undefined) {

@@ -392,6 +392,7 @@ export default class SemanticEnginePlugin extends Plugin {
     return {
       paths: async () => this.app.vault.getMarkdownFiles().map(f => f.path).filter(p => included(p, this.excluded)),
       read: async path => { const f = this.app.vault.getAbstractFileByPath(path); return f instanceof TFile ? this.app.vault.read(f) : null; },
+      stat: async path => { const f = this.app.vault.getAbstractFileByPath(path); return f instanceof TFile ? { mtime: f.stat.mtime, size: f.stat.size } : null; },
       replace: async (path, content, expected) => {
         this.suppress.add(path);
         try {

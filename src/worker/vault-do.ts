@@ -25,6 +25,8 @@ const SCOPE_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 const VALID_OP_ID = (id: string) => /^[a-zA-Z0-9_-]{16,100}$/.test(id);
 const VALID_SHA = (sha: string) => /^[a-f0-9]{64}$/.test(sha);
 const LEGACY_MANIFEST_KEY = 'vault/manifest.json';
+const MAX_INDEX_ATTEMPTS = 5;
+const DAILY_BACKUP_MS = 24 * 60 * 60 * 1000;
 
 export function validateScope(scope: VaultScope): VaultScope {
   if (!SCOPE_RE.test(scope.tenantId) || !SCOPE_RE.test(scope.vaultId)) {
@@ -568,6 +570,12 @@ export class VaultCoordinator {
         };
       }
 
+      // Clear any dead-lettered outbox entries for this path now that a new revision exists.
+      sql.exec('DELETE FROM index_outbox WHERE path = ? AND attempts >= ?', input.path, MAX_INDEX_ATTEMPTS);
+      if (input.old_path) {
+        sql.exec('DELETE FROM index_outbox WHERE path = ? AND attempts >= ?', input.old_path, MAX_INDEX_ATTEMPTS);
+      }
+
       if (input.kind === 'rename') {
         const src = this.getHead(input.old_path!, 'note');
         if (!src || src.deleted || src.sha !== input.expected_sha) {
@@ -623,6 +631,12 @@ export class VaultCoordinator {
         at
       );
       const seq = sql.exec<{ seq: number }>('SELECT last_insert_rowid() AS seq').toArray()[0].seq;
+
+      // Clear any dead-lettered outbox entries for this path now that a new revision exists.
+      sql.exec('DELETE FROM index_outbox WHERE path = ? AND attempts >= ?', input.path, MAX_INDEX_ATTEMPTS);
+      if (input.old_path) {
+        sql.exec('DELETE FROM index_outbox WHERE path = ? AND attempts >= ?', input.old_path, MAX_INDEX_ATTEMPTS);
+      }
 
       if (input.kind === 'rename') {
         // Tombstone old_path first so case-only rename satisfies the unique index on active path_lower.
@@ -1268,6 +1282,22 @@ export class VaultCoordinator {
     return { path, sha, size: bytes.byteLength, type: meta.type, mime: contentType, seq, operation_id: opId };
   }
 
+  private async runMaintenance(scope: VaultScope, force = false, nowMs = Date.now()) {
+    const headSeq = this.headSeq();
+    const lastBackupSeq = Number(this.getMeta('last_backup_seq') || '0');
+    const lastBackupAt = this.getMeta('last_backup_at');
+    const due = force || !lastBackupAt || nowMs - Date.parse(lastBackupAt) >= DAILY_BACKUP_MS;
+    let backup: { key: string; checksum: string; head_seq: number } | null = null;
+    if (due && headSeq > lastBackupSeq) {
+      const snap = await this.exportSnapshotToR2(scope);
+      this.setMeta('last_backup_seq', String(snap.head_seq));
+      this.setMeta('last_backup_at', new Date(nowMs).toISOString());
+      backup = { key: snap.key, checksum: snap.checksum, head_seq: snap.head_seq };
+    }
+    const compacted = due ? this.compactJournal(30, 50000, nowMs) : { compacted: 0, min_retained_seq: Number(this.getMeta('min_retained_seq') || '0') };
+    return { ran_backup: backup !== null, backup, compacted };
+  }
+
   async fetch(request: Request): Promise<Response> {
     try {
       this.ensureSchema();
@@ -1366,10 +1396,11 @@ export class VaultCoordinator {
         const limit = Math.max(1, Math.min(100, Number(url.searchParams.get('limit') || '16')));
         const now = Date.now();
         const rows = this.sql()
-          .exec('SELECT * FROM index_outbox WHERE next_retry_at <= ? ORDER BY seq ASC LIMIT ?', now, limit)
+          .exec('SELECT * FROM index_outbox WHERE attempts < ? AND next_retry_at <= ? ORDER BY seq ASC LIMIT ?', MAX_INDEX_ATTEMPTS, now, limit)
           .toArray();
-        const total = this.sql().exec<{ n: number }>('SELECT COUNT(*) AS n FROM index_outbox').toArray()[0]?.n ?? 0;
-        return Response.json({ items: rows, total_pending: total, head_seq: this.headSeq() });
+        const total = this.sql().exec<{ n: number }>('SELECT COUNT(*) AS n FROM index_outbox WHERE attempts < ?', MAX_INDEX_ATTEMPTS).toArray()[0]?.n ?? 0;
+        const deadLetters = this.sql().exec<{ n: number }>('SELECT COUNT(*) AS n FROM index_outbox WHERE attempts >= ?', MAX_INDEX_ATTEMPTS).toArray()[0]?.n ?? 0;
+        return Response.json({ items: rows, total_pending: total, dead_letter_count: deadLetters, head_seq: this.headSeq() });
       }
       if (url.pathname === '/outbox/ack' && request.method === 'POST') {
         const body = (await request.json()) as { seq: number };
@@ -1380,20 +1411,27 @@ export class VaultCoordinator {
         const body = (await request.json()) as { seq: number; error: string };
         const row = this.sql().exec<{ attempts: number }>('SELECT attempts FROM index_outbox WHERE seq = ?', body.seq).toArray()[0];
         const attempts = (row?.attempts ?? 0) + 1;
+        const deadLettered = attempts >= MAX_INDEX_ATTEMPTS;
         const backoffMs = Math.min(300_000, Math.pow(2, Math.min(attempts, 6)) * 5_000);
+        const nextRetryAt = Date.now() + backoffMs;
         this.sql().exec(
           'UPDATE index_outbox SET attempts = ?, next_retry_at = ?, last_error = ? WHERE seq = ?',
           attempts,
-          Date.now() + backoffMs,
+          nextRetryAt,
           String(body.error || 'Index failed').slice(0, 200),
           body.seq
         );
-        return Response.json({ attempts, next_retry_at: Date.now() + backoffMs });
+        return Response.json({ attempts, dead_lettered: deadLettered, next_retry_at: nextRetryAt });
+      }
+      if (url.pathname === '/maintenance' && request.method === 'POST') {
+        const body = (await request.json().catch(() => ({}))) as { force?: boolean; now_ms?: number };
+        return Response.json(await this.runMaintenance(scope, Boolean(body.force), body.now_ms));
       }
       if (url.pathname === '/stats' && request.method === 'GET') {
         const activeNotes = this.sql().exec<{ n: number }>(`SELECT COUNT(*) AS n FROM heads WHERE kind = 'note' AND deleted = 0`).toArray()[0]?.n ?? 0;
         const journalCount = this.sql().exec<{ n: number }>('SELECT COUNT(*) AS n FROM journal').toArray()[0]?.n ?? 0;
-        const outboxCount = this.sql().exec<{ n: number }>('SELECT COUNT(*) AS n FROM index_outbox').toArray()[0]?.n ?? 0;
+        const outboxCount = this.sql().exec<{ n: number }>('SELECT COUNT(*) AS n FROM index_outbox WHERE attempts < ?', MAX_INDEX_ATTEMPTS).toArray()[0]?.n ?? 0;
+        const deadLetters = this.sql().exec<{ n: number }>('SELECT COUNT(*) AS n FROM index_outbox WHERE attempts >= ?', MAX_INDEX_ATTEMPTS).toArray()[0]?.n ?? 0;
         return Response.json({
           scope,
           head_seq: this.headSeq(),
@@ -1401,6 +1439,9 @@ export class VaultCoordinator {
           active_notes: activeNotes,
           journal_entries: journalCount,
           outbox_pending: outboxCount,
+          dead_letter_count: deadLetters,
+          last_backup_at: this.getMeta('last_backup_at'),
+          last_backup_seq: Number(this.getMeta('last_backup_seq') || '0'),
         });
       }
       if (url.pathname === '/attachment' && request.method === 'PUT') {

@@ -83,7 +83,6 @@ async function collectGarbage(env: Env, limit = 1000) {
 async function updateLinksForPaths(env: Env, changedPaths: string[]) {
   if (!changedPaths.length) return;
   const affectedSources = new Set<string>(changedPaths);
-  // Find any notes whose raw_links reference the changed path or its basename.
   const targetKeys = new Set<string>();
   for (const p of changedPaths) {
     targetKeys.add(p);
@@ -98,18 +97,56 @@ async function updateLinksForPaths(env: Env, changedPaths: string[]) {
     const incoming = await env.DB.prepare(`SELECT DISTINCT source FROM raw_links WHERE target IN (${part.map(() => '?').join(',')})`).bind(...part).all<{source: string}>();
     for (const r of incoming.results) affectedSources.add(r.source);
   }
-  const notes = await env.DB.prepare('SELECT path,aliases FROM notes WHERE active=1').all<{path: string; aliases: string}>();
-  const paths = new Set(notes.results.map(n => n.path)), aliases = new Map<string, string[]>();
-  for (const n of notes.results) for (const a of JSON.parse(n.aliases) as string[]) aliases.set(a, [...(aliases.get(a) || []), n.path]);
 
+  // Targeted lookups only (no full-table scan of `notes`): verify active sources and gather
+  // candidate target rows strictly for the raw_links emitted by affectedSources.
   const sources = [...affectedSources];
+  const activeSources = new Set<string>();
+  for (let i = 0; i < sources.length; i += 40) {
+    const part = sources.slice(i, i + 40);
+    const rows = await env.DB.prepare(`SELECT path FROM notes WHERE active=1 AND path IN (${part.map(() => '?').join(',')})`).bind(...part).all<{path: string}>();
+    for (const r of rows.results) activeSources.add(r.path);
+  }
+
+  const sourceRawLinks = new Map<string, string[]>();
+  const neededTargets = new Set<string>();
+  for (const src of activeSources) {
+    const raw = await env.DB.prepare('SELECT target FROM raw_links WHERE source=?').bind(src).all<{target: string}>();
+    const list = raw.results.map(r => r.target);
+    sourceRawLinks.set(src, list);
+    for (const t of list) neededTargets.add(t);
+  }
+
+  const paths = new Set<string>(activeSources);
+  const aliases = new Map<string, string[]>();
+  const seenCandidate = new Set<string>();
+  const addCandidate = (n: { path: string; aliases: string }) => {
+    if (seenCandidate.has(n.path)) return;
+    seenCandidate.add(n.path);
+    paths.add(n.path);
+    for (const a of JSON.parse(n.aliases) as string[]) {
+      aliases.set(a, [...(aliases.get(a) || []), n.path]);
+    }
+  };
+
+  for (const rawTarget of neededTargets) {
+    const clean = rawTarget.replace(/^\.\//, '');
+    const withMd = clean.endsWith('.md') ? clean : clean + '.md';
+    const base = (withMd.split('/').pop() || withMd);
+    const exactOrSuffix = await env.DB.prepare(
+      `SELECT path, aliases FROM notes WHERE active=1 AND (path = ? OR path = ? OR path LIKE ? OR aliases LIKE ?) LIMIT 25`
+    )
+      .bind(clean, withMd, `%/${base}`, `%${rawTarget}%`)
+      .all<{ path: string; aliases: string }>();
+    for (const row of exactOrSuffix.results) addCandidate(row);
+  }
+
   const queries: D1PreparedStatement[] = [];
   for (const src of sources) {
     queries.push(env.DB.prepare('DELETE FROM links WHERE source=?').bind(src));
-    if (!paths.has(src)) continue;
-    const raw = await env.DB.prepare('SELECT target FROM raw_links WHERE source=?').bind(src).all<{target: string}>();
-    for (const link of raw.results) {
-      const target = resolveLink(src, link.target, paths, aliases);
+    if (!activeSources.has(src)) continue;
+    for (const rawTarget of sourceRawLinks.get(src) || []) {
+      const target = resolveLink(src, rawTarget, paths, aliases);
       if (target) queries.push(env.DB.prepare('INSERT OR IGNORE INTO links(source,target) VALUES(?,?)').bind(src, target));
     }
   }
