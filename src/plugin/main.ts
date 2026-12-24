@@ -1,6 +1,7 @@
 import { Notice, Plugin, PluginSettingTab, Setting, TFile, requestUrl, normalizePath, Modal } from 'obsidian';
 import { APP_VERSION, CONFLICT_FOLDER, digest, endpoint, included, includedAttachment, HttpError, type NoteContent, type RemoteAttachment, type RemoteNote } from '../shared';
-import { conflictSourcePath, emptyState, syncVault, deliveryReceipt, type Delivery, type LocalVault, type RemoteVault, type SyncProgress, type SyncState } from './sync';
+import { conflictSourcePath, emptyState, syncVault, syncVaultDelta, deliveryReceipt, type Delivery, type DeltaRemoteVault, type LocalVault, type RemoteVault, type SyncProgress, type SyncState } from './sync';
+import { loadPersistedState, savePersistedState } from './state-store';
 import { attachmentConflictPath, emptyAttachmentState, syncAttachments, type AttachmentSyncState, type LocalBinaryVault, type RemoteBinaryVault } from './attachments';
 import { applyPluginUpdate, checkLatestPluginRelease, type UpdateCheckResult } from './updater';
 
@@ -39,14 +40,29 @@ export default class SemanticEnginePlugin extends Plugin {
     return id;
   }
 
-  private loadDevice() {
-    this.token = this.app.loadLocalStorage(this.stateKey() + ':token') || '';
-    const raw = this.app.loadLocalStorage(this.stateKey() + ':state') as Partial<SyncState> | null;
+  private legacyStore() {
+    return {
+      load: (k: string) => this.app.loadLocalStorage(k),
+      save: (k: string, v: unknown) => this.app.saveLocalStorage(k, v),
+    };
+  }
+
+  private hydrateState(raw: Partial<SyncState> | null) {
     this.state = {
       files: raw?.files && typeof raw.files === 'object' ? raw.files : {},
       deleted: Array.isArray(raw?.deleted) ? raw.deleted : [],
       conflicts: raw?.conflicts && typeof raw.conflicts === 'object' ? raw.conflicts : {},
+      cursor: typeof raw?.cursor === 'number' ? raw.cursor : undefined,
+      dirty: Array.isArray(raw?.dirty) ? raw.dirty : [],
+      pendingRenames: raw?.pendingRenames && typeof raw.pendingRenames === 'object' ? raw.pendingRenames : {},
+      lastFullReconcileAt: typeof raw?.lastFullReconcileAt === 'number' ? raw.lastFullReconcileAt : undefined,
     };
+  }
+
+  private loadDevice() {
+    this.token = this.app.loadLocalStorage(this.stateKey() + ':token') || '';
+    const raw = this.app.loadLocalStorage(this.stateKey() + ':state') as Partial<SyncState> | null;
+    this.hydrateState(raw);
     const rawAtt = this.app.loadLocalStorage(this.stateKey() + ':attachments') as Partial<AttachmentSyncState> | null;
     this.attachmentState = {
       files: rawAtt?.files && typeof rawAtt.files === 'object' ? rawAtt.files : {},
@@ -54,7 +70,12 @@ export default class SemanticEnginePlugin extends Plugin {
     };
   }
 
-  async checkpoint() { this.app.saveLocalStorage(this.stateKey() + ':state', this.state); }
+  private async loadDeviceAsync() {
+    const stored = await loadPersistedState<Partial<SyncState>>(this.stateKey() + ':state', this.legacyStore());
+    if (stored) this.hydrateState(stored);
+  }
+
+  async checkpoint() { await savePersistedState(this.stateKey() + ':state', this.state, this.legacyStore()); }
   async checkpointAttachments() { this.app.saveLocalStorage(this.stateKey() + ':attachments', this.attachmentState); }
 
   private resetInterval() {
@@ -66,6 +87,7 @@ export default class SemanticEnginePlugin extends Plugin {
   async onload() {
     this.settings = { ...defaults, ...await this.loadData() };
     this.loadDevice();
+    await this.loadDeviceAsync();
     this.statusEl = this.addStatusBarItem();
     this.statusEl.addClass('semantic-engine-status-bar');
     this.registerDomEvent(this.statusEl, 'click', () => void this.showStatus());
@@ -86,8 +108,20 @@ export default class SemanticEnginePlugin extends Plugin {
         new Notice(e instanceof Error ? e.message : 'Invalid Semantic Engine pairing link.', 7000);
       }
     });
-    this.registerEvent(this.app.vault.on('create', () => this.schedule()));
-    this.registerEvent(this.app.vault.on('modify', () => this.schedule()));
+    this.registerEvent(this.app.vault.on('create', file => {
+      if (!this.suppress.has(file.path) && /\.md$/i.test(file.path)) {
+        this.state.dirty = [...new Set([...(this.state.dirty || []), file.path])];
+        void this.checkpoint();
+      }
+      this.schedule();
+    }));
+    this.registerEvent(this.app.vault.on('modify', file => {
+      if (!this.suppress.has(file.path) && /\.md$/i.test(file.path)) {
+        this.state.dirty = [...new Set([...(this.state.dirty || []), file.path])];
+        void this.checkpoint();
+      }
+      this.schedule();
+    }));
     this.registerEvent(this.app.vault.on('delete', file => {
       if (!this.suppress.has(file.path)) {
         const deleted = Object.keys(this.state.files).filter(p => p === file.path || p.startsWith(file.path + '/'));
@@ -108,6 +142,9 @@ export default class SemanticEnginePlugin extends Plugin {
         const deleted = Object.keys(this.state.files).filter(p => p === old || p.startsWith(old + '/'));
         if (deleted.length) {
           this.state.deleted = [...new Set([...this.state.deleted, ...deleted])];
+          if (/\.md$/i.test(file.path) && this.state.files[old]) {
+            this.state.pendingRenames = { ...(this.state.pendingRenames || {}), [file.path]: old };
+          }
           void this.checkpoint();
         }
         const deletedAtt = Object.keys(this.attachmentState.files).filter(p => p === old || p.startsWith(old + '/'));
@@ -390,6 +427,41 @@ export default class SemanticEnginePlugin extends Plugin {
     };
   }
 
+  private remoteDelta(): DeltaRemoteVault {
+    const base = endpoint(this.settings.server);
+    return {
+      delta: async (cursor, limit) => {
+        if (this.token.length < 32) throw new Error('Add the device sync token in plugin settings.');
+        const res = await requestUrl({
+          url: `${base}/api/sync/delta?cursor=${cursor}&limit=${limit}`,
+          method: 'GET',
+          headers: { Authorization: `Bearer ${this.token}`, 'Content-Type': 'application/json' },
+          throw: false,
+        });
+        if (res.status === 410) {
+          const data = res.json as { min_cursor?: number; head_seq?: number };
+          return { expired: true, code: 'cursor_expired', min_cursor: data?.min_cursor ?? 0, head_seq: data?.head_seq ?? 0 };
+        }
+        if (res.status >= 400) throw new HttpError(res.status, res.json?.error || 'Delta sync failed.');
+        return res.json;
+      },
+      snapshot: (afterPath, limit, snapshotSeq) => {
+        const q = new URLSearchParams({ after_path: afterPath, limit: String(limit) });
+        if (snapshotSeq !== undefined) q.set('snapshot_seq', String(snapshotSeq));
+        return this.api('/api/sync/snapshot?' + q.toString());
+      },
+      push: operations => this.api('/api/sync/push', 'POST', { operations }),
+      read: async path => {
+        const res = await this.api<NoteContent>('/api/note?path=' + encodeURIComponent(path));
+        if (typeof res.content !== 'string' || typeof res.sha !== 'string') throw new HttpError(502, 'Incomplete note download. Will retry automatically.');
+        return res;
+      },
+      setCursor: async (deviceId, ackSeq) => {
+        await this.api('/api/sync/cursor', 'POST', { device_id: deviceId, ack_seq: ackSeq });
+      },
+    };
+  }
+
   async sync(notify = false) {
     if (this.busy) { this.rerun = true; return; }
     if (!this.settings.enabled) {
@@ -402,10 +474,25 @@ export default class SemanticEnginePlugin extends Plugin {
     let progressNotice: Notice | null = null;
     let lastNoticeAt = 0;
     try {
-      const config = await this.api<{ excluded_prefixes?: string[]; delivery_receipts?: boolean; attachments?: boolean }>('/api/config');
+      const config = await this.api<{ excluded_prefixes?: string[]; delivery_receipts?: boolean; attachments?: boolean; delta_sync?: boolean; sync_limits?: { max_push_batch?: number; max_delta_limit?: number; max_snapshot_limit?: number } }>('/api/config');
       if (!Array.isArray(config.excluded_prefixes)) throw new HttpError(502, 'Unexpected configuration response (check Wi-Fi sign-in). Your notes remain safe on this device.');
       this.excluded = config.excluded_prefixes;
-      const result = await syncVault(
+      const result = config.delta_sync
+        ? await syncVaultDelta(
+            this.local(),
+            this.remoteDelta(),
+            this.state,
+            () => this.checkpoint(),
+            this.deviceId(),
+            this.excluded,
+            {
+              maxPushBatch: config.sync_limits?.max_push_batch,
+              maxDeltaLimit: config.sync_limits?.max_delta_limit,
+              maxSnapshotLimit: config.sync_limits?.max_snapshot_limit,
+              forceReconcile: notify,
+            }
+          )
+        : await syncVault(
         this.local(),
         this.remote(),
         this.state,
