@@ -1,4 +1,4 @@
-import { CONFLICT_FOLDER, digest, included, type BaseNote, type NoteContent, type RemoteNote } from '../shared';
+import { CONFLICT_FOLDER, digest, HttpError, included, type BaseNote, type NoteContent, type RemoteNote } from '../shared';
 export interface LocalVault {
   paths(): Promise<string[]>;
   read(path: string): Promise<string | null>;
@@ -18,13 +18,22 @@ export interface SyncState {
   conflicts: Record<string,string>;
 }
 export const emptyState = (): SyncState => ({files:{},deleted:[],conflicts:{}});
+
+export function isConflictError(e: unknown): boolean {
+  if (e instanceof HttpError) {
+    return e.status >= 400 && e.status < 500 && e.status !== 408 && e.status !== 429;
+  }
+  const msg = e instanceof Error ? e.message : '';
+  return /already exists|256 KiB|not allowed|excluded/i.test(msg);
+}
+
 export async function syncVault(local:LocalVault, remote:RemoteVault, state:SyncState, checkpoint:()=>Promise<void>, excluded:string[] = []) {
   const remoteNotes=(await remote.list()).filter(n=>included(n.path,excluded));
   const remoteMap=new Map(remoteNotes.map(n=>[n.path,n]));
   const paths=new Set([...(await local.paths()).filter(p=>included(p,excluded)),...remoteMap.keys(),...Object.keys(state.files).filter(p=>included(p,excluded))]);
   const deletions:{path:string;sha:string}[]=[];
   let pulled=0,pushed=0,deleted=0,blockDeletes=false;
-  const failures:string[]=[];
+  const failures:string[]=[], transient:string[]=[];
   for (const path of [...paths].sort()) {
     try {
       const text=await local.read(path), r=remoteMap.get(path), base=state.files[path];
@@ -58,6 +67,8 @@ export async function syncVault(local:LocalVault, remote:RemoteVault, state:Sync
           if(oldBase&&oldRemote&&oldRemote.sha===oldBase.sha&&await local.read(caseSource)===null) {
             await remote.remove(caseSource,oldBase.sha);
             remoteMap.delete(caseSource);
+            const queued=deletions.findIndex(d=>d.path===caseSource);
+            if(queued!==-1) deletions.splice(queued,1);
             delete state.files[caseSource];delete state.conflicts[caseSource];
             state.deleted=state.deleted.filter(p=>p!==caseSource);
             deleted++;await checkpoint();
@@ -79,16 +90,33 @@ export async function syncVault(local:LocalVault, remote:RemoteVault, state:Sync
         await local.conflict(path,fresh.content,fresh.sha);
         state.conflicts[path]='Both copies differ. Your note is unchanged; the cloud copy is in Semantic Engine Conflicts.';failures.push(path);await checkpoint();
       }
-    } catch(e) {blockDeletes=true;failures.push(path);state.conflicts[path]=e instanceof Error?e.message:'Sync failed; changes kept locally.';await checkpoint();}
+    } catch(e) {
+      blockDeletes=true;
+      if (isConflictError(e)) {
+        failures.push(path);
+        state.conflicts[path]=e instanceof Error?e.message:'Sync conflict; changes kept locally.';
+        await checkpoint();
+      } else {
+        transient.push(path);
+      }
+    }
   }
   // Finish uploads before deletions: a failed rename upload must not delete the source.
   if(!blockDeletes) for(const item of deletions) {
     try {
       if(await local.read(item.path)!==null) continue;
       await remote.remove(item.path,item.sha);delete state.files[item.path];delete state.conflicts[item.path];state.deleted=state.deleted.filter(p=>p!==item.path);deleted++;await checkpoint();
-    } catch(e) {failures.push(item.path);state.conflicts[item.path]=e instanceof Error?e.message:'Delete failed.';await checkpoint();}
+    } catch(e) {
+      if (isConflictError(e)) {
+        failures.push(item.path);
+        state.conflicts[item.path]=e instanceof Error?e.message:'Delete conflict.';
+        await checkpoint();
+      } else {
+        transient.push(item.path);
+      }
+    }
   }
-  return {pulled,pushed,deleted,conflicts:[...new Set(failures)]};
+  return {pulled,pushed,deleted,conflicts:[...new Set(failures)],transient:[...new Set(transient)]};
 }
 
 // A receipt must describe a verified local copy, not simply a successful HTTP read.

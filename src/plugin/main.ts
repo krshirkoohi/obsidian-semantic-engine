@@ -96,6 +96,7 @@ export default class SemanticEnginePlugin extends Plugin {
     }));
     this.resetInterval();
     this.registerDomEvent(document, 'visibilitychange', () => { if (document.visibilityState === 'visible') this.schedule(); });
+    this.registerDomEvent(window, 'online', () => this.schedule());
     this.app.workspace.onLayoutReady(() => this.schedule());
   }
 
@@ -151,11 +152,22 @@ export default class SemanticEnginePlugin extends Plugin {
       throw: false,
     });
     if (result.status >= 400) {
-      let error = 'Server request failed. Changes remain on this device.';
-      try { error = result.json.error || error; } catch {}
+      let error = result.status === 401
+        ? 'Device sync token was rejected. Check plugin settings.'
+        : result.status === 429 || result.status >= 500
+          ? 'Cloudflare server is temporarily busy or unreachable. Your notes remain safe on this device.'
+          : 'Server request failed. Changes remain on this device.';
+      try { error = result.json?.error || error; } catch {}
       throw new HttpError(result.status, error);
     }
-    return result.json as T;
+    let parsed: unknown;
+    try { parsed = result.json; } catch {
+      throw new HttpError(502, 'Wi-Fi sign-in page or proxy intercepted the connection. Your notes remain safe on this device.');
+    }
+    if (!parsed || typeof parsed !== 'object') {
+      throw new HttpError(502, 'Unexpected server response. Your notes remain safe on this device.');
+    }
+    return parsed as T;
   }
 
   async testConnection(): Promise<string> {
@@ -172,8 +184,16 @@ export default class SemanticEnginePlugin extends Plugin {
 
   private remote(): RemoteVault {
     return {
-      list: async () => (await this.api<{ notes: RemoteNote[] }>('/api/notes')).notes,
-      read: path => this.api<NoteContent>('/api/note?path=' + encodeURIComponent(path)),
+      list: async () => {
+        const res = await this.api<{ notes?: RemoteNote[] }>('/api/notes');
+        if (!Array.isArray(res.notes)) throw new HttpError(502, 'Unexpected inventory response (check Wi-Fi connection).');
+        return res.notes;
+      },
+      read: async path => {
+        const res = await this.api<NoteContent>('/api/note?path=' + encodeURIComponent(path));
+        if (typeof res.content !== 'string' || typeof res.sha !== 'string') throw new HttpError(502, 'Incomplete note download. Will retry automatically.');
+        return res;
+      },
       write: (path, content, sha) => this.api<RemoteNote>('/api/note', 'PUT', { path, content, expected_sha: sha }),
       remove: async (path, sha) => { await this.api('/api/note', 'DELETE', { path, expected_sha: sha }); },
     };
@@ -187,7 +207,8 @@ export default class SemanticEnginePlugin extends Plugin {
     const activeIds = new Set<string>();
     let offset: number | null = 0, ackFailures = 0;
     do {
-      const page: { deliveries: Delivery[]; next_offset: number | null } = await this.api('/api/deliveries?offset=' + offset);
+      const page: { deliveries?: Delivery[]; next_offset?: number | null } = await this.api('/api/deliveries?offset=' + offset);
+      if (!Array.isArray(page.deliveries)) throw new HttpError(502, 'Unexpected delivery queue response.');
       for (const item of page.deliveries) {
         activeIds.add(item.id);
         if (sent[item.id] === 'applied') continue;
@@ -199,7 +220,7 @@ export default class SemanticEnginePlugin extends Plugin {
           this.app.saveLocalStorage(cacheKey, sent);
         } catch { ackFailures++; }
       }
-      offset = page.next_offset;
+      offset = page.next_offset ?? null;
     } while (offset !== null);
     // Prune superseded operation IDs so mobile localStorage stays bounded.
     let pruned = false;
@@ -268,7 +289,8 @@ export default class SemanticEnginePlugin extends Plugin {
     this.busy = true;
     this.setStatus('Syncing');
     try {
-      const config = await this.api<{ excluded_prefixes: string[]; delivery_receipts?: boolean }>('/api/config');
+      const config = await this.api<{ excluded_prefixes?: string[]; delivery_receipts?: boolean }>('/api/config');
+      if (!Array.isArray(config.excluded_prefixes)) throw new HttpError(502, 'Unexpected configuration response (check Wi-Fi sign-in). Your notes remain safe on this device.');
       this.excluded = config.excluded_prefixes;
       const result = await syncVault(this.local(), this.remote(), this.state, () => this.checkpoint(), this.excluded);
       if (result.pushed || result.deleted) await this.api('/api/sync', 'POST', {});
@@ -277,10 +299,19 @@ export default class SemanticEnginePlugin extends Plugin {
         try { receiptPending = (await this.acknowledgeDeliveries()) > 0; } catch { receiptPending = true; }
       }
       this.lastSyncAt = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-      this.lastError = null;
-      this.setStatus(result.conflicts.length ? `${result.conflicts.length} notes need attention` : receiptPending ? 'Synced (receipts pending)' : 'Synced');
+      this.lastError = result.transient.length ? `${result.transient.length} note(s) waiting for stable connection.` : null;
+      this.setStatus(
+        result.conflicts.length
+          ? `${result.conflicts.length} notes need attention`
+          : result.transient.length
+            ? 'Waiting for connection (saved locally)'
+            : receiptPending
+              ? 'Synced (receipts pending)'
+              : 'Synced'
+      );
       if (notify || result.conflicts.length) {
-        new Notice(`Semantic Engine: ${result.pushed} uploaded, ${result.pulled} downloaded, ${result.deleted} deleted. ${result.conflicts.length} notes need attention.`);
+        const retryNote = result.transient.length ? ` ${result.transient.length} queued for retry.` : '';
+        new Notice(`Semantic Engine: ${result.pushed} uploaded, ${result.pulled} downloaded, ${result.deleted} deleted. ${result.conflicts.length} notes need attention.${retryNote}`);
       }
     } catch (e) {
       this.lastError = e instanceof Error ? e.message : 'Sync failed.';
