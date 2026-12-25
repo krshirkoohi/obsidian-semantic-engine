@@ -5,6 +5,9 @@ import { parseNote, resolveLink } from './markdown';
 import type { Env } from './types';
 import { digest, MAX_NOTE_BYTES, type RemoteAttachment } from '../shared';
 const MODEL = '@cf/baai/bge-small-en-v1.5';
+const VECTOR_DIMS = 384;
+// Workers Free Vectorize allowance: 5 million stored vector dimensions per account.
+const FREE_VECTOR_DIMENSIONS = 5_000_000;
 export async function embed(env: Env, texts: string[]): Promise<number[][]> {
   const result = await env.AI.run(MODEL, { text: texts }) as { data: number[][] };
   if (!Array.isArray(result?.data) || result.data.length !== texts.length || result.data.some(v => v.length !== 384 || v.some(x => !Number.isFinite(x)))) throw new Error('Embedding service returned an invalid shape.');
@@ -13,6 +16,26 @@ export async function embed(env: Env, texts: string[]): Promise<number[][]> {
 async function state(env: Env, key: string, value: unknown) {
   await env.DB.prepare('INSERT OR REPLACE INTO state(key,value) VALUES (?,?)').bind(key, JSON.stringify(value)).run();
 }
+// Workers Free allows 100,000 D1 rows written per account per UTC day. Keep an
+// approximate running count so a large import pauses well before the hard limit
+// and resumes after the 00:00 UTC reset instead of failing with code 7500.
+export const DAILY_WRITE_BUDGET = 80_000;
+const utcDay = () => new Date().toISOString().slice(0, 10);
+async function writesToday(env: Env): Promise<number> {
+  const row = await env.DB.prepare('SELECT value FROM state WHERE key=?').bind(`writes:${utcDay()}`).first<{value: string}>();
+  return row ? Number(JSON.parse(row.value)) || 0 : 0;
+}
+async function recordWrites(env: Env, rows: number) {
+  if (rows <= 0) return;
+  const day = utcDay();
+  await env.DB.batch([
+    env.DB.prepare(`INSERT INTO state(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=CAST(CAST(value AS INTEGER)+? AS TEXT)`).bind(`writes:${day}`, String(rows), rows),
+    env.DB.prepare("DELETE FROM state WHERE key LIKE 'writes:%' AND key<>?").bind(`writes:${day}`),
+  ]);
+}
+// Rough rows written per indexed chunk: chunks row + 2 indexes, FTS5 trigger
+// shadow rows, vector_gc insert/delete, and the matching deletes on reindex.
+const ROWS_PER_CHUNK = 12;
 async function retire(env: Env, path: string, remove: boolean) {
   await env.DB.batch([
     env.DB.prepare('INSERT OR IGNORE INTO vector_gc(id) SELECT id FROM chunks WHERE path=?').bind(path),
@@ -46,6 +69,7 @@ async function indexNote(env: Env, path: string, sha: string, commit: string, co
     ...parsed.chunks.map(c => env.DB.prepare('DELETE FROM vector_gc WHERE id=?').bind(c.id)),
   ];
   await env.DB.batch(queries);
+  return parsed.chunks.length * ROWS_PER_CHUNK + parsed.links.length * 2 + 10;
 }
 function formatBytes(bytes: number): string {
   if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
@@ -154,7 +178,20 @@ async function updateLinksForPaths(env: Env, changedPaths: string[]) {
 }
 async function syncMirrorFromOutbox(env: Env, vault: DurableVaultClient) {
   const started = Date.now();
+  const used = await writesToday(env);
+  if (used >= DAILY_WRITE_BUDGET) {
+    // Pause until the 00:00 UTC reset; the next day's cron resumes indexing.
+    return { budget_paused: true, writes_today: used, processed: 0, failed_this_batch: 0, complete: false, continue: false };
+  }
   const batch = await vault.outbox(8);
+  if (!batch.items.length) {
+    // Nothing due now (idle, or every pending item is in retry backoff): write nothing
+    // and do not re-arm the 30 s alarm. The cron picks up retries when they are due.
+    const idleRow = await env.DB.prepare('SELECT COUNT(*) AS n FROM notes WHERE active=1').first<{n: number}>();
+    const idleIndexed = idleRow?.n ?? 0;
+    return { idle: true, source_commit: String(batch.head_seq), source_notes: idleIndexed + batch.total_pending, indexed_notes: idleIndexed, remaining: batch.total_pending, processed: 0, failed_this_batch: 0, complete: batch.total_pending === 0, continue: false };
+  }
+  let estimatedRows = 0;
   const changedPaths = new Set<string>();
   let processed = 0, failed = 0;
   for (const item of batch.items) {
@@ -171,10 +208,18 @@ async function syncMirrorFromOutbox(env: Env, vault: DurableVaultClient) {
         const att = atts.find(a => a.path === item.path);
         if (att) await indexAttachment(env, att, String(batch.head_seq));
       } else {
+        const existing = await env.DB.prepare('SELECT sha FROM notes WHERE path=? AND active=1').bind(item.path).first<{sha: string}>();
+        if (!item.old_path && existing?.sha === item.sha) {
+          // Same revision already indexed (re-upload, snapshot rebuild, retry): skip all writes.
+          await vault.ackOutbox(item.seq);
+          processed++;
+          continue;
+        }
         const content = await vault.blob(item.sha);
         if (new TextEncoder().encode(content).length > MAX_NOTE_BYTES) throw new Error('Note is too large.');
-        await indexNote(env, item.path, item.sha, String(batch.head_seq), content, false);
+        estimatedRows += await indexNote(env, item.path, item.sha, String(batch.head_seq), content, false);
       }
+      estimatedRows += 8;
       changedPaths.add(item.path);
       await vault.ackOutbox(item.seq);
       processed++;
@@ -207,7 +252,10 @@ async function syncMirrorFromOutbox(env: Env, vault: DurableVaultClient) {
   await state(env, 'sync', report);
   if (!remaining) await state(env, 'last_complete', { commit: String(batch.head_seq), at: new Date().toISOString() });
   await env.DB.prepare("DELETE FROM state WHERE key='last_error'").run();
-  return { ...report, continue: remaining > failed };
+  await recordWrites(env, estimatedRows + changedPaths.size * 4 + 6);
+  // Only re-arm the fast alarm while real progress is being made; items waiting in
+  // backoff are retried by the cron instead of a 30 s loop that does nothing.
+  return { ...report, continue: processed > 0 && remaining > failed };
 }
 async function rebuildLinks(env: Env) {
   const notes = await env.DB.prepare('SELECT path,aliases FROM notes WHERE active=1').all<{path: string; aliases: string}>();
@@ -274,7 +322,18 @@ export async function syncMirror(env: Env) {
 export async function mirrorStatus(env: Env) {
   const rows = await env.DB.prepare('SELECT key,value FROM state').all<{key: string; value: string}>();
   const errors = await env.DB.prepare('SELECT path,error,attempted_at FROM index_errors ORDER BY attempted_at DESC LIMIT 20').all();
-  return { ...Object.fromEntries(rows.results.map(r => [r.key, JSON.parse(r.value)])), errors: errors.results, vector_consistency: 'eventual', freshness_note: 'Search reflects the indexed snapshot. Use get_note for the current vault revision.' };
+  const chunkRow = await env.DB.prepare('SELECT COUNT(*) AS n FROM chunks').first<{n: number}>();
+  const storedVectors = chunkRow?.n ?? 0;
+  const vector_capacity = {
+    stored_vectors: storedVectors,
+    stored_dimensions: storedVectors * VECTOR_DIMS,
+    free_tier_dimensions: FREE_VECTOR_DIMENSIONS,
+    percent_used: Math.round((storedVectors * VECTOR_DIMS / FREE_VECTOR_DIMENSIONS) * 1000) / 10,
+    warning: storedVectors * VECTOR_DIMS >= FREE_VECTOR_DIMENSIONS * 0.8
+      ? 'Vectorize storage is above 80% of the Workers Free allowance (5M dimensions, about 13,000 chunks). New notes may fail to index once it is full.'
+      : undefined,
+  };
+  return { ...Object.fromEntries(rows.results.filter(r => !r.key.startsWith('writes:')).map(r => [r.key, JSON.parse(r.value)])), writes_today: await writesToday(env), daily_write_budget: DAILY_WRITE_BUDGET, vector_capacity, errors: errors.results, vector_consistency: 'eventual', freshness_note: 'Search reflects the indexed snapshot. Use get_note for the current vault revision.' };
 }
 export class MirrorCoordinator {
   private active: Promise<unknown> | null = null;

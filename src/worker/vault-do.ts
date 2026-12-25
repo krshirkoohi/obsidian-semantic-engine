@@ -26,6 +26,9 @@ const VALID_OP_ID = (id: string) => /^[a-zA-Z0-9_-]{16,100}$/.test(id);
 const VALID_SHA = (sha: string) => /^[a-f0-9]{64}$/.test(sha);
 const LEGACY_MANIFEST_KEY = 'vault/manifest.json';
 const MAX_INDEX_ATTEMPTS = 5;
+// SQLite Durable Objects on Workers Free get 100,000 rows written per day and
+// cannot start at all once over it; deletes count. Compact in bounded slices.
+const MAX_COMPACT_ROWS_PER_RUN = 5_000;
 const DAILY_BACKUP_MS = 24 * 60 * 60 * 1000;
 
 export function validateScope(scope: VaultScope): VaultScope {
@@ -1014,9 +1017,10 @@ export class VaultCoordinator {
       const sql = this.sql();
       const victims = sql
         .exec<{ max_seq: number | null; count: number }>(
-          'SELECT MAX(seq) AS max_seq, COUNT(*) AS count FROM journal WHERE seq <= ? AND at < ?',
+          'SELECT MAX(seq) AS max_seq, COUNT(*) AS count FROM (SELECT seq FROM journal WHERE seq <= ? AND at < ? ORDER BY seq ASC LIMIT ?)',
           maxCompactSeq,
-          cutoffIso
+          cutoffIso,
+          MAX_COMPACT_ROWS_PER_RUN
         )
         .toArray()[0];
       if (!victims || !victims.count || !victims.max_seq) {
