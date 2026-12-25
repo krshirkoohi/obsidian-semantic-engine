@@ -5,9 +5,10 @@ import { mkdir, readFile } from 'node:fs/promises';
 import { digest, MAX_NOTE_BYTES } from '../src/shared';
 import { fetchLatestRelease, formatD1QuotaError, htmlToMarkdown, isNewerVersion, isPlaceholderSecret, parseGitHubRelease, sanitiseImportFilename, validateImportFile } from '../src/shared-updates';
 import { applyPluginUpdate, checkLatestPluginRelease, type PluginFsAdapter } from '../src/plugin/updater';
-import { deriveResourceNames, runSafeDeploy } from '../scripts/cf-deploy.mjs';
+import { deriveResourceNames, ensureSetupClaimSecret, runSafeDeploy } from '../scripts/cf-deploy.mjs';
 
 const FRESH_ORIGIN = 'https://example-notes.workers.dev';
+const CLAIM_TOKEN = '7c1e0b9a4d2f68e3b5a90c7d1f4e2b8a6c3d9e0f';
 
 async function freshOneClickHarness(extraBindings: Record<string, string> = {}) {
   await mkdir('dist', { recursive: true });
@@ -38,6 +39,7 @@ async function freshOneClickHarness(extraBindings: Record<string, string> = {}) 
             EXCLUDED_PREFIXES: 'Private\nTemplates',
             ENABLE_CHATGPT_WRITES: 'false',
             UPDATE_CHANNEL: 'stable',
+            SETUP_CLAIM_TOKEN: CLAIM_TOKEN,
             ...extraBindings,
           },
           r2Buckets: { VAULT_R2: 'example-vault' },
@@ -98,7 +100,7 @@ describe('non-developer onboarding, Apple Notes import, privacy boundary and upd
       expect(setupHtml).toContain('no fixed 5,000-note cap');
 
       const ownerPassword = 'vault-private-passphrase-2026-secure-0001';
-      const sealForm = new URLSearchParams({ vault_name: "Example Vault", owner_password: ownerPassword });
+      const sealForm = new URLSearchParams({ claim_token: CLAIM_TOKEN, vault_name: "Example Vault", owner_password: ownerPassword });
       const sealedRes = await h.call('/setup/seal', {
         method: 'POST',
         headers: { Origin: FRESH_ORIGIN, 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -411,6 +413,7 @@ describe('non-developer onboarding, Apple Notes import, privacy boundary and upd
         method: 'POST',
         headers: { Origin: FRESH_ORIGIN, 'Content-Type': 'application/x-www-form-urlencoded' },
         body: new URLSearchParams({
+          claim_token: CLAIM_TOKEN,
           vault_name: 'Test',
           owner_password: 'replace-with-a-different-random-secret-at-least-32-characters',
         }).toString(),
@@ -422,7 +425,7 @@ describe('non-developer onboarding, Apple Notes import, privacy boundary and upd
       const sealRes = await h.call('/setup/seal', {
         method: 'POST',
         headers: { Origin: FRESH_ORIGIN, 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({ vault_name: 'Clean Vault', owner_password: realPassword }).toString(),
+        body: new URLSearchParams({ claim_token: CLAIM_TOKEN, vault_name: 'Clean Vault', owner_password: realPassword }).toString(),
         redirect: 'manual',
       });
       expect(sealRes.status).toBe(302);
@@ -479,5 +482,150 @@ describe('non-developer onboarding, Apple Notes import, privacy boundary and upd
     expect(validateImportFile('Note.md', '# Hello', 'html').ok).toBe(false);
     expect(htmlToMarkdown('<h2>Groceries</h2><ul><li>Milk</li></ul>')).toContain('## Groceries');
     expect(parseGitHubRelease({ tag_name: 'v1.0.0', body: 'Hello' })?.version).toBe('1.0.0');
+  });
+});
+
+describe('Finding 9: first-run seal needs the deploy-time claim code and is atomic', () => {
+  const seal = (h: Awaited<ReturnType<typeof freshOneClickHarness>>, fields: Record<string, string>) =>
+    h.call('/setup/seal', {
+      method: 'POST',
+      headers: { Origin: FRESH_ORIGIN, 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ vault_name: 'Claimed Vault', ...fields }).toString(),
+      redirect: 'manual',
+    });
+  const login = (h: Awaited<ReturnType<typeof freshOneClickHarness>>, password: string) =>
+    h.call('/setup/login', {
+      method: 'POST',
+      headers: { Origin: FRESH_ORIGIN, 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ password }).toString(),
+      redirect: 'manual',
+    });
+
+  it('stays locked without a claim secret and rejects a wrong claim code', async () => {
+    const locked = await freshOneClickHarness({ SETUP_CLAIM_TOKEN: '' });
+    try {
+      const page = await (await locked.call('/setup')).text();
+      expect(page).toContain('Setup is locked');
+      expect(page).toContain('SETUP_CLAIM_TOKEN');
+      expect(await (await locked.call('/health')).json()).toMatchObject({ configured: false, setup_claim_ready: false });
+      const res = await seal(locked, { claim_token: CLAIM_TOKEN, owner_password: 'f0e1d2c3b4a5968778695a4b3c2d1e0f9a8b7c6d' });
+      expect(res.status).toBe(503);
+      expect(await (await locked.call('/health')).json()).toMatchObject({ configured: false });
+    } finally {
+      await locked.close();
+    }
+    const h = await freshOneClickHarness();
+    try {
+      expect(await (await h.call('/setup')).text()).toContain('name="claim_token"');
+      const wrong = await seal(h, { claim_token: 'b'.repeat(20) + 'c9d8e7f6a5b4c3d2e1f0', owner_password: 'f0e1d2c3b4a5968778695a4b3c2d1e0f9a8b7c6d' });
+      expect(wrong.status).toBe(403);
+      const missing = await seal(h, { owner_password: 'f0e1d2c3b4a5968778695a4b3c2d1e0f9a8b7c6d' });
+      expect(missing.status).toBe(403);
+      expect(await (await h.call('/health')).json()).toMatchObject({ configured: false });
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('lets exactly one of two concurrent seals win, and restores a recorded seal if the KV write was lost', async () => {
+    const h = await freshOneClickHarness();
+    try {
+      const pwA = 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4-first';
+      const pwB = '9f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c-second';
+      const [ra, rb] = await Promise.all([
+        seal(h, { claim_token: CLAIM_TOKEN, owner_password: pwA }),
+        seal(h, { claim_token: CLAIM_TOKEN, owner_password: pwB }),
+      ]);
+      // The loser sees 409 (lost the coordinator claim) or 401 (KV already sealed by then).
+      expect([ra.status, rb.status].filter(x => x === 302)).toHaveLength(1);
+      expect([401, 409]).toContain(ra.status === 302 ? rb.status : ra.status);
+      const winner = ra.status === 302 ? pwA : pwB;
+      const loser = winner === pwA ? pwB : pwA;
+      expect((await login(h, winner)).status).toBe(302);
+      expect((await login(h, loser)).status).toBe(200); // login page re-rendered with an error
+      const kv = h.bindings.OAUTH_KV as KVNamespace;
+      const stored = JSON.parse((await kv.get('setup:sealed-config'))!);
+      expect(stored.ownerPassword).toBe(winner);
+
+      // Simulate the KV write after the claim being lost: /setup restores it from the coordinator.
+      await kv.delete('setup:sealed-config');
+      expect(await (await h.call('/health')).json()).toMatchObject({ configured: false });
+      const again = await seal(h, { claim_token: CLAIM_TOKEN, owner_password: pwB + '-x' });
+      expect(again.status).toBe(409);
+      const repaired = await h.call('/setup', { redirect: 'manual' });
+      expect(repaired.status).toBe(302);
+      expect(JSON.parse((await kv.get('setup:sealed-config'))!).ownerPassword).toBe(winner);
+      expect(await (await h.call('/health')).json()).toMatchObject({ configured: true });
+
+      // The coordinator itself admits exactly one claim per claim code, however requests
+      // interleave. (A different claim hash replaces the record: that is the deliberate
+      // reset path when the owner changes SETUP_CLAIM_TOKEN.)
+      const coord = (h.bindings.MIRROR as DurableObjectNamespace).get((h.bindings.MIRROR as DurableObjectNamespace).idFromName('setup-seal'));
+      const claim = (hash: string) => coord.fetch('https://mirror.internal/setup-seal/claim', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ claim_hash: hash, config: { probe: true } }) });
+      const fresh = 'c'.repeat(64);
+      const results = await Promise.all([claim(fresh), claim(fresh), claim(fresh), claim(fresh)]);
+      expect(results.map(r => r.status).sort()).toEqual([200, 409, 409, 409]);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('keeps an already sealed deployment working without any claim secret', async () => {
+    const h = await freshOneClickHarness({ SETUP_CLAIM_TOKEN: '' });
+    try {
+      const ownerPassword = 'd4c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9-already-sealed';
+      await (h.bindings.OAUTH_KV as KVNamespace).put('setup:sealed-config', JSON.stringify({
+        publicUrl: FRESH_ORIGIN, ownerPassword, syncToken: '0123456789abcdef'.repeat(4).replace(/0/g, 'a').replace(/1/g, 'b'),
+        vaultName: 'Old Vault', enableWrites: false, updateChannel: 'stable', sealedAt: '2026-10-01T00:00:00.000Z',
+      }));
+      expect(await (await h.call('/health')).json()).toMatchObject({ configured: true });
+      expect((await login(h, ownerPassword)).status).toBe(302);
+      expect((await seal(h, { owner_password: ownerPassword })).status).toBe(401);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('cf-deploy creates and prints a claim code only when the secret is missing and the Worker still needs setup', async () => {
+    const logs: string[] = [];
+    const calls: { args: string[]; input?: string }[] = [];
+    const deps = (secretNames: string[]) => ({
+      runWrangler: (args: string[], input?: string) => {
+        calls.push({ args, input });
+        if (args[0] === 'secret' && args[1] === 'list') return { ok: true, stdout: JSON.stringify(secretNames.map(name => ({ name, type: 'secret_text' }))), stderr: '' };
+        if (args[0] === 'deploy') return { ok: true, stdout: 'Published https://notes-app.demo-acct.workers.dev', stderr: '' };
+        return { ok: true, stdout: 'ok', stderr: '' };
+      },
+      randomToken: () => 'feedc0de'.repeat(5),
+      log: (m: string) => logs.push(m),
+    });
+    const created = ensureSetupClaimSecret(deps([]), ['--config', 'wrangler.jsonc']);
+    expect(created).toEqual({ created: true, present: true });
+    const put = calls.find(c => c.args[0] === 'secret' && c.args[1] === 'put')!;
+    expect(put.args).toEqual(['secret', 'put', 'SETUP_CLAIM_TOKEN', '--config', 'wrangler.jsonc']);
+    expect(put.input).toBe('feedc0de'.repeat(5) + '\n');
+    expect(logs.some(l => l.includes('feedc0de'.repeat(5)))).toBe(true);
+
+    calls.length = 0; logs.length = 0;
+    expect(ensureSetupClaimSecret(deps(['SETUP_CLAIM_TOKEN']), [])).toEqual({ created: false, present: true });
+    expect(calls.some(c => c.args[1] === 'put')).toBe(false);
+    expect(logs.join('\n')).not.toContain('feedc0de');
+
+    // Through runSafeDeploy: skipped for a configured Worker or a usable claim secret;
+    // a placeholder left in the deploy form (listed but reported unusable) is replaced.
+    const cases: { configured: boolean; ready?: boolean; names: string[]; put: boolean }[] = [
+      { configured: true, names: [], put: false },
+      { configured: false, ready: true, names: ['SETUP_CLAIM_TOKEN'], put: false },
+      { configured: false, ready: false, names: [], put: true },
+      { configured: false, ready: false, names: ['SETUP_CLAIM_TOKEN'], put: true },
+    ];
+    for (const c of cases) {
+      calls.length = 0;
+      const result = await runSafeDeploy({ ...deps(c.names), fetchHealth: async () => ({ ok: true, status: 200, configured: c.configured, setupClaimReady: c.ready }) }, {
+        configPath: 'wrangler.jsonc', workerName: 'example-notes', ensureSetupClaim: true, retryDelayMs: 0,
+      });
+      expect(calls.some(x => x.args[0] === 'secret' && x.args[1] === 'put'), JSON.stringify(c)).toBe(c.put);
+      expect(JSON.stringify(result)).not.toContain('feedc0de');
+    }
   });
 });

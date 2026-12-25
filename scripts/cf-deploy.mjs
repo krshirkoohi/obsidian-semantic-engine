@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parse } from 'jsonc-parser';
@@ -40,6 +41,48 @@ export function deriveResourceNames(projectName, rawConfig) {
   };
 }
 
+export const SETUP_CLAIM_SECRET = 'SETUP_CLAIM_TOKEN';
+
+/**
+ * Makes sure an unconfigured one-click deployment has a setup claim code: without
+ * the SETUP_CLAIM_TOKEN Worker secret, /setup/seal refuses to seal, so whoever finds
+ * the URL first cannot take over the vault. If the secret is missing, generate one,
+ * store it as a Worker secret and print it once in the deploy log for the owner to
+ * enter on /setup. An existing secret is never read or printed, and is replaced only
+ * when the unconfigured Worker reports it unusable (opts.replaceUnusable: a
+ * placeholder left in the deploy form).
+ */
+export function ensureSetupClaimSecret(deps, cfgArgs, opts = {}) {
+  const list = deps.runWrangler(['secret', 'list', '--format', 'json', ...cfgArgs]);
+  if (!list.ok) {
+    deps.log(`Could not list Worker secrets to check ${SETUP_CLAIM_SECRET}. If /setup says setup is locked, add a ${SETUP_CLAIM_SECRET} secret (32+ random characters) in the Cloudflare dashboard.`);
+    return { created: false, present: null };
+  }
+  let names = [];
+  try {
+    const parsed = JSON.parse(list.stdout.slice(list.stdout.indexOf('[')));
+    names = Array.isArray(parsed) ? parsed.map(x => x && x.name).filter(Boolean) : [];
+  } catch {
+    deps.log(`Could not read the Worker secret list; leaving ${SETUP_CLAIM_SECRET} unchanged.`);
+    return { created: false, present: null };
+  }
+  if (names.includes(SETUP_CLAIM_SECRET) && !opts.replaceUnusable) {
+    deps.log(`${SETUP_CLAIM_SECRET} is already set (value not shown). Use it on /setup to seal the vault.`);
+    return { created: false, present: true };
+  }
+  if (names.includes(SETUP_CLAIM_SECRET)) {
+    deps.log(`${SETUP_CLAIM_SECRET} holds a placeholder or too-short value that /setup will not accept; replacing it.`);
+  }
+  const token = (deps.randomToken || (() => randomBytes(20).toString('hex')))();
+  const put = deps.runWrangler(['secret', 'put', SETUP_CLAIM_SECRET, ...cfgArgs], token + '\n');
+  if (!put.ok) {
+    deps.log(`Could not create ${SETUP_CLAIM_SECRET}: ${(put.stderr || put.stdout).trim()}. Add it in the Cloudflare dashboard before opening /setup.`);
+    return { created: false, present: false };
+  }
+  deps.log(`Setup claim code (enter it on /setup to seal your vault; it is only needed once): ${token}`);
+  return { created: true, present: true };
+}
+
 /**
  * Automated, zero-terminal Cloudflare deployment and update pipeline:
  * 1. Records current deployed version ID (for automatic rollback on updates).
@@ -48,6 +91,8 @@ export function deriveResourceNames(projectName, rawConfig) {
  * 4. Runs D1 schema migrations automatically (with plain-English code 7500 guidance).
  * 5. Deploys the Worker.
  * 6. Waits for Cloudflare edge propagation and verifies /health; rolls back only if truly unreachable after timeout.
+ * 7. With opts.ensureSetupClaim, makes sure an unconfigured deployment has a SETUP_CLAIM_TOKEN
+ *    secret (creating and printing one if missing). Sealed or secret-configured deployments are untouched.
  */
 export async function runSafeDeploy(deps, opts) {
   const cfgArgs = ['--config', opts.configPath];
@@ -108,6 +153,8 @@ export async function runSafeDeploy(deps, opts) {
   let healthOk = true;
   let healthAttempts = 0;
   let rolledBack = false;
+  let healthConfigured = null;
+  let healthClaimReady = null;
   if (targetUrl) {
     const healthEndpoint = `${targetUrl.replace(/\/$/, '')}/health`;
     healthOk = false;
@@ -119,6 +166,8 @@ export async function runSafeDeploy(deps, opts) {
         lastStatus = `HTTP ${res.status}`;
         if (res.ok) {
           healthOk = true;
+          if (typeof res.configured === 'boolean') healthConfigured = res.configured;
+          if (typeof res.setupClaimReady === 'boolean') healthClaimReady = res.setupClaimReady;
           deps.log(`Health check passed on attempt ${attempt}/${maxHealthAttempts} (${healthEndpoint} -> HTTP ${res.status}).`);
           break;
         }
@@ -145,7 +194,14 @@ export async function runSafeDeploy(deps, opts) {
     }
   }
 
-  return { previousVersion, backedUp, healthOk, healthAttempts, rolledBack, deployedUrl: targetUrl };
+  // 7. Setup claim code for a deployment that still needs /setup (configured: false),
+  //    or when health could not tell us.
+  let setupClaim = null;
+  if (opts.ensureSetupClaim && healthConfigured !== true && healthClaimReady !== true) {
+    setupClaim = ensureSetupClaimSecret(deps, cfgArgs, { replaceUnusable: healthConfigured === false && healthClaimReady === false });
+  }
+
+  return { previousVersion, backedUp, healthOk, healthAttempts, rolledBack, deployedUrl: targetUrl, ...(setupClaim ? { setupClaimCreated: setupClaim.created } : {}) };
 }
 
 export async function runCfDeployCli() {
@@ -172,16 +228,25 @@ export async function runCfDeployCli() {
 
   const cli = fileURLToPath(new URL('../node_modules/wrangler/bin/wrangler.js', import.meta.url));
   const deps = {
-    runWrangler: args => {
+    runWrangler: (args, input) => {
       const r = spawnSync(process.execPath, [cli, ...args], {
         encoding: 'utf8',
         env: { ...process.env, WRANGLER_SEND_METRICS: 'false' },
+        ...(input !== undefined ? { input } : {}),
       });
       return { ok: r.status === 0, stdout: r.stdout || '', stderr: r.stderr || '' };
     },
     fetchHealth: async url => {
       const res = await fetch(url);
-      return { ok: res.ok, status: res.status };
+      let configured, setupClaimReady;
+      if (res.ok) {
+        try {
+          const body = await res.json();
+          if (typeof body?.configured === 'boolean') configured = body.configured;
+          if (typeof body?.setup_claim_ready === 'boolean') setupClaimReady = body.setup_claim_ready;
+        } catch {}
+      }
+      return { ok: res.ok, status: res.status, configured, setupClaimReady };
     },
     log: msg => console.log(`[cf-deploy] ${msg}`),
   };
@@ -196,6 +261,7 @@ export async function runCfDeployCli() {
     r2Bucket: derived.r2Bucket,
     vectorizeIndex: derived.vectorizeIndex,
     healthUrl: publicUrl,
+    ensureSetupClaim: process.env.OSE_SKIP_SETUP_CLAIM !== '1',
   });
   console.log('[cf-deploy] Complete:', JSON.stringify(result));
 }
