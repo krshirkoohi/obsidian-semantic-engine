@@ -19,6 +19,7 @@ Use synthetic data only, in a new isolated deployment, with production untouched
 - [ ] Deploy from the public Deploy to Cloudflare button.
 - [ ] If Cloudflare asks, Vectorize dimensions are 384 and metric is cosine.
 - [ ] Deploy secret fields are explained; placeholder secrets fail closed and `/setup` seals real credentials.
+- [ ] `/setup` refuses to seal without the `SETUP_CLAIM_TOKEN` claim code (locked page when the secret is missing; 403 for a wrong code), and the deploy log prints a generated claim code when none was set.
 - [ ] First search answer arrives within 10 minutes of clicking deploy.
 - [ ] Pairing link and QR contain a generated device token, never a placeholder.
 - [ ] Markdown, plain text and Apple Notes HTML import work.

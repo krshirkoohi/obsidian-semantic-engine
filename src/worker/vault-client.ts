@@ -18,6 +18,10 @@ export type DeliveryQueuePage = {
   has_more?: boolean;
 };
 
+export type RebuildResult =
+  | { rebuilt: true; head_seq: number; snapshot_head_seq: number; min_retained_seq: number; heads_count: number; operations_count: number; verified_objects: number; index_deletes_queued: number }
+  | { rebuilt: false; status: 'idle' | 'verifying' | 'failed'; verified?: number; total?: number; error?: string | null; [key: string]: unknown };
+
 export interface TrackedR2Vault {
   readonly excluded: string[];
   allowed(path: string): string;
@@ -259,8 +263,21 @@ export class DurableVaultClient implements TrackedR2Vault {
     return this.json<{ key: string; checksum: string; head_seq: number; heads_count: number; operations_count: number }>('/export-snapshot', 'POST');
   }
 
-  async rebuildFromBackupSnapshot(key: string) {
-    return this.json<{ rebuilt: true; head_seq: number; heads_count: number; operations_count: number }>('/rebuild-snapshot', 'POST', { key });
+  /**
+   * Starts (or restarts) a rebuild from an R2 backup snapshot. `rebuilt: true` when
+   * it finished in this request; otherwise it is still verifying R2 objects in pages
+   * and continues on its own (see rebuildStatus / continueRebuild).
+   */
+  async rebuildFromBackupSnapshot(key: string, indexedPaths?: string[]) {
+    return this.json<RebuildResult>('/rebuild-snapshot', 'POST', { key, ...(indexedPaths ? { indexed_paths: indexedPaths } : {}) });
+  }
+
+  async continueRebuild() {
+    return this.json<RebuildResult>('/rebuild-continue', 'POST', {});
+  }
+
+  async rebuildStatus() {
+    return this.json<Record<string, unknown> & { status: 'idle' | 'verifying' | 'failed' }>('/rebuild-status');
   }
 
   async stats() {
@@ -268,7 +285,7 @@ export class DurableVaultClient implements TrackedR2Vault {
   }
 
   async outbox(limit = 8): Promise<{
-    items: { seq: number; path: string; old_path: string | null; kind: 'note' | 'attachment'; sha: string; deleted: number; attempts: number }[];
+    items: { seq: number; path: string; old_path: string | null; kind: 'note' | 'attachment'; sha: string; deleted: number; attempts: number; superseded?: boolean }[];
     total_pending: number;
     dead_letter_count?: number;
     head_seq: number;

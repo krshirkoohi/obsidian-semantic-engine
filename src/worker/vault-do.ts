@@ -30,6 +30,11 @@ const MAX_INDEX_ATTEMPTS = 5;
 // cannot start at all once over it; deletes count. Compact in bounded slices.
 const MAX_COMPACT_ROWS_PER_RUN = 5_000;
 const DAILY_BACKUP_MS = 24 * 60 * 60 * 1000;
+// Snapshot restore verifies R2 objects in pages so a large vault never needs more
+// than ~40 R2 subrequests in one invocation (Workers Free allows 50 per request).
+// Each page also re-reads the snapshot itself, so 39 + 1 stays under the limit.
+export const RESTORE_VERIFY_BATCH = 39;
+const RESTORE_MAX_TRANSIENT_RETRIES = 5;
 
 export function validateScope(scope: VaultScope): VaultScope {
   if (!SCOPE_RE.test(scope.tenantId) || !SCOPE_RE.test(scope.vaultId)) {
@@ -64,7 +69,13 @@ export function r2BackupKey(scope: VaultScope, seq: number, timestamp: string): 
   return `${r2Prefix(scope)}/backups/snapshot-${seq}-${timestamp.replace(/[:.]/g, '-')}.json`;
 }
 
-type RevisionBlob = { path: string; content: string | null; previous: string | null; at: string };
+/**
+ * Immutable revision object. `old_path` is set only on the first revision written
+ * by a rename: it names the path that `previous` belongs to, so history can follow
+ * the chain across the rename. Revisions written by earlier versions never carry it; for
+ * those the journal/operations rename record is used instead (see historyChain).
+ */
+type RevisionBlob = { path: string; content: string | null; previous: string | null; at: string; old_path?: string };
 
 type LegacyManifest = {
   commit: string;
@@ -121,6 +132,18 @@ type OpRow = {
   at: string;
 };
 
+type OutboxRow = {
+  seq: number;
+  path: string;
+  old_path: string | null;
+  kind: string;
+  sha: string;
+  deleted: number;
+  attempts: number;
+  next_retry_at: number;
+  last_error: string | null;
+};
+
 interface BackupSnapshotPayload {
   version: 1;
   tenant_id: string;
@@ -132,9 +155,38 @@ interface BackupSnapshotPayload {
   operations: OpRow[];
 }
 
+interface RestoreJob {
+  key: string;
+  checksum: string;
+  /** Index of the next restore target (see restoreTargets) to verify. */
+  next: number;
+  total: number;
+  status: 'verifying' | 'failed';
+  started_at: string;
+  updated_at: string;
+  transient_failures: number;
+  error?: string;
+}
+
 interface BackupSnapshotEnvelope {
   checksum: string;
   payload: BackupSnapshotPayload;
+}
+
+/**
+ * Whether an index outbox row is still the latest change for its paths, given the
+ * current heads. `superseded`: a later seq updated the row's path, so the mirror
+ * must not apply it. `old_path` is cleared when that path now holds a live note
+ * committed after the row (its own row owns it), so the rename's delete is skipped.
+ */
+export function outboxRowFreshness(
+  row: { seq: number; old_path: string | null },
+  head: { updated_seq: number } | null,
+  oldHead: { updated_seq: number; deleted: number } | null
+): { superseded: boolean; old_path: string | null } {
+  const superseded = Boolean(head && head.updated_seq > row.seq);
+  const oldPathOvertaken = Boolean(row.old_path && oldHead && !oldHead.deleted && oldHead.updated_seq > row.seq);
+  return { superseded, old_path: oldPathOvertaken ? null : row.old_path };
 }
 
 function parseExcluded(env: Env): string[] {
@@ -344,6 +396,99 @@ export class VaultCoordinator {
   }
 
   /**
+   * Index outbox rows are keyed by journal seq (one per change). Before queueing a
+   * new change for `paths`, remove what older rows would still do to those paths,
+   * dead letters included, while keeping their effect on any other path:
+   *  - a row indexing one of `paths` is dropped; if it was a rename whose old_path
+   *    is some other path, it becomes a plain index delete of that old_path;
+   *  - a rename row whose old_path is one of `paths` keeps indexing its own path
+   *    but no longer deletes old_path (the new change now owns that path).
+   * Must run inside the caller's transaction.
+   */
+  private supersedeOutbox(kind: 'note' | 'attachment', paths: string[]) {
+    const list = [...new Set(paths)];
+    if (!list.length) return;
+    const ph = list.map(() => '?').join(',');
+    const sql = this.sql();
+    sql.exec(
+      `DELETE FROM index_outbox WHERE kind = ? AND path IN (${ph}) AND (old_path IS NULL OR old_path IN (${ph}))`,
+      kind,
+      ...list,
+      ...list
+    );
+    sql.exec(
+      `UPDATE index_outbox SET path = old_path, old_path = NULL, deleted = 1, attempts = 0, next_retry_at = 0, last_error = NULL
+       WHERE kind = ? AND path IN (${ph}) AND old_path IS NOT NULL`,
+      kind,
+      ...list
+    );
+    sql.exec(`UPDATE index_outbox SET old_path = NULL WHERE kind = ? AND old_path IN (${ph})`, kind, ...list);
+  }
+
+  /**
+   * For a revision written by a rename before revisions recorded `old_path`, find
+   * the source path from the journal (indexed by path) or, once the journal has been
+   * compacted, from the retained operations table.
+   */
+  private legacyRenameSource(path: string, sha: string): string | null {
+    const fromJournal = this.sql()
+      .exec<{ old_path: string | null }>(
+        `SELECT old_path FROM journal WHERE path = ? AND sha = ? AND kind = 'rename' AND old_path IS NOT NULL LIMIT 1`,
+        path,
+        sha
+      )
+      .toArray()[0]?.old_path;
+    if (fromJournal) return fromJournal;
+    const fromOps = this.sql()
+      .exec<{ old_path: string | null }>(
+        `SELECT old_path FROM operations WHERE path = ? AND sha = ? AND kind = 'rename' AND old_path IS NOT NULL LIMIT 1`,
+        path,
+        sha
+      )
+      .toArray()[0]?.old_path;
+    return fromOps || null;
+  }
+
+  /**
+   * Walks a note's committed revision chain from its current head, newest first,
+   * following it across renames. Every revision must belong to the expected path:
+   * the note's own path, or the source path of a rename once the walk passes the
+   * rename's first revision. `visit` returns true to stop. Returns the next unvisited
+   * revision SHA (null when the chain ended).
+   */
+  private async historyChain(
+    scope: VaultScope,
+    path: string,
+    max: number,
+    visit: (sha: string, rev: RevisionBlob) => boolean
+  ): Promise<string | null> {
+    const head = this.getHead(path, 'note');
+    let sha: string | null = head?.sha ?? null;
+    let expected = path;
+    // The newer revision just visited, when it carries no old_path (legacy format).
+    let legacyNewer: { path: string; sha: string } | null = null;
+    for (let count = 0; sha && count < max; count++) {
+      const rev = await this.readRevisionBlob(scope, sha);
+      if (rev.path !== expected) {
+        // Only a recorded rename may change the path; the lookup runs only here, at
+        // the step where the path actually changes.
+        const source: string | null = legacyNewer ? this.legacyRenameSource(legacyNewer.path, legacyNewer.sha) : null;
+        if (source !== rev.path) throw new HttpError(503, 'Invalid history chain.');
+        expected = rev.path;
+      }
+      if (visit(sha, rev)) return null;
+      if (typeof rev.old_path === 'string' && rev.old_path) {
+        expected = rev.old_path;
+        legacyNewer = null;
+      } else {
+        legacyNewer = { path: rev.path, sha };
+      }
+      sha = rev.previous;
+    }
+    return sha;
+  }
+
+  /**
    * One-time backward-compatible import from legacy `vault/manifest.json` for default scope.
    * Safe and idempotent; never modifies or deletes legacy R2 objects.
    */
@@ -532,22 +677,19 @@ export class VaultCoordinator {
       if (liveSha !== input.expected_sha) {
         throw new HttpError(409, 'The note changed on another device. Read the latest revision with get_note before restoring.');
       }
-      let cursorSha: string | null = cur?.sha ?? null;
       let restoredContent: string | null = null;
-      for (let count = 0; cursorSha && count < 100; count++) {
-        const rev = await this.readRevisionBlob(scope, cursorSha);
-        if (rev.path !== input.path) throw new HttpError(503, 'Invalid history chain.');
-        if (cursorSha === input.revision && rev.content !== null) {
+      await this.historyChain(scope, input.path, 100, (sha, rev) => {
+        if (sha === input.revision && rev.content !== null) {
           restoredContent = rev.content;
-          break;
+          return true;
         }
-        cursorSha = rev.previous;
-      }
+        return false;
+      });
       if (restoredContent === null) {
         throw new HttpError(404, 'Revision is not among the 100 most recent committed, recoverable versions of this note.');
       }
-      validateMarkdown(restoredContent);
-      content = restoredContent;
+      validateMarkdown(restoredContent as string);
+      content = restoredContent as string;
       prevSha = cur?.sha ?? null;
     } else if (input.kind === 'rename') {
       if (input.expected_sha === null) throw new HttpError(400, 'Rename requires the current expected_sha of old_path.');
@@ -563,7 +705,9 @@ export class VaultCoordinator {
     }
 
     // Phase 1: Write immutable R2 revision object(s) BEFORE mutating DO SQLite.
-    const newRev: RevisionBlob = { path: input.path, content, previous: prevSha, at };
+    const newRev: RevisionBlob = input.kind === 'rename'
+      ? { path: input.path, content, previous: prevSha, at, old_path: input.old_path! }
+      : { path: input.path, content, previous: prevSha, at };
     const newSha = await this.putRevisionBlob(scope, newRev);
     let oldTombstoneSha: string | null = null;
     if (input.kind === 'rename' && renameSourceHead) {
@@ -593,12 +737,6 @@ export class VaultCoordinator {
           delivery: 'pending' as const,
           replayed: true,
         };
-      }
-
-      // Clear any dead-lettered outbox entries for this path now that a new revision exists.
-      sql.exec('DELETE FROM index_outbox WHERE path = ? AND attempts >= ?', input.path, MAX_INDEX_ATTEMPTS);
-      if (input.old_path) {
-        sql.exec('DELETE FROM index_outbox WHERE path = ? AND attempts >= ?', input.old_path, MAX_INDEX_ATTEMPTS);
       }
 
       if (input.kind === 'rename') {
@@ -657,11 +795,10 @@ export class VaultCoordinator {
       );
       const seq = sql.exec<{ seq: number }>('SELECT last_insert_rowid() AS seq').toArray()[0].seq;
 
-      // Clear any dead-lettered outbox entries for this path now that a new revision exists.
-      sql.exec('DELETE FROM index_outbox WHERE path = ? AND attempts >= ?', input.path, MAX_INDEX_ATTEMPTS);
-      if (input.old_path) {
-        sql.exec('DELETE FROM index_outbox WHERE path = ? AND attempts >= ?', input.old_path, MAX_INDEX_ATTEMPTS);
-      }
+      // The new row is authoritative for path (and old_path): drop or narrow every
+      // older queued row for them, dead letters included, so retrying an older
+      // change can never re-index stale text or revive a deleted note.
+      this.supersedeOutbox('note', input.old_path ? [input.path, input.old_path] : [input.path]);
 
       if (input.kind === 'rename') {
         // Tombstone old_path first so case-only rename satisfies the unique index on active path_lower.
@@ -754,6 +891,22 @@ export class VaultCoordinator {
     return { path, sha: head.sha, content: rev.content, seq: head.updated_seq, commit: String(this.headSeq()) };
   }
 
+  /**
+   * Marks outbox items a newer change has already overtaken, so the mirror never
+   * applies an older revision over a newer one (for example a retried old edit
+   * after a delete). An item is `superseded` when the head for its path was
+   * updated by a later seq; the newer change has its own row (or was already
+   * indexed). A rename's old_path delete is dropped when that path holds a live
+   * note committed later, so it cannot erase the re-created note's index.
+   */
+  private annotateOutbox(rows: OutboxRow[]) {
+    return rows.map(row => {
+      const head = this.getHead(row.path, row.kind === 'attachment' ? 'attachment' : 'note');
+      const oldHead = row.old_path ? this.getHead(row.old_path, 'note') : null;
+      return { ...row, ...outboxRowFreshness(row, head, oldHead) };
+    });
+  }
+
   private listNotes() {
     const rows = this.sql()
       .exec<HeadRow>(`SELECT * FROM heads WHERE kind = 'note' AND deleted = 0 ORDER BY path ASC`)
@@ -767,33 +920,28 @@ export class VaultCoordinator {
   private async history(scope: VaultScope, path: string, limit = 20) {
     this.allowedNote(path);
     const safeLimit = Math.max(1, Math.min(100, Math.floor(limit || 20)));
-    const head = this.getHead(path, 'note');
-    let sha: string | null = head?.sha ?? null;
-    const versions: { sha: string; at: string; deleted: boolean; content: string | null }[] = [];
-    while (sha && versions.length < safeLimit) {
-      const rev = await this.readRevisionBlob(scope, sha);
-      if (rev.path !== path) throw new HttpError(503, 'Invalid history chain.');
-      versions.push({ sha, at: rev.at, deleted: rev.content === null, content: rev.content });
-      sha = rev.previous;
-    }
-    return { path, versions, truncated: sha !== null };
+    const versions: { sha: string; at: string; deleted: boolean; content: string | null; path: string }[] = [];
+    const next = await this.historyChain(scope, path, safeLimit, (sha, rev) => {
+      // `path` is where this revision lived: it differs from the requested path for
+      // revisions from before a rename.
+      versions.push({ sha, at: rev.at, deleted: rev.content === null, content: rev.content, path: rev.path });
+      return false;
+    });
+    return { path, versions, truncated: next !== null };
   }
 
   private async readRevision(scope: VaultScope, path: string, targetSha: string) {
     this.allowedNote(path);
     if (!VALID_SHA(targetSha)) throw new HttpError(400, 'Invalid revision.');
-    const head = this.getHead(path, 'note');
-    let sha: string | null = head?.sha ?? null;
-    for (let count = 0; sha && count < 100; count++) {
-      const rev = await this.readRevisionBlob(scope, sha);
-      if (rev.path !== path) throw new HttpError(503, 'Invalid history chain.');
-      if (sha === targetSha) {
-        if (rev.content !== null) validateMarkdown(rev.content);
-        return { path, sha, at: rev.at, deleted: rev.content === null, content: rev.content };
-      }
-      sha = rev.previous;
-    }
-    throw new HttpError(404, 'Revision is not among the 100 most recent committed versions of this note.');
+    let found: { path: string; sha: string; at: string; deleted: boolean; content: string | null; revision_path: string } | null = null;
+    await this.historyChain(scope, path, 100, (sha, rev) => {
+      if (sha !== targetSha) return false;
+      if (rev.content !== null) validateMarkdown(rev.content);
+      found = { path, sha, at: rev.at, deleted: rev.content === null, content: rev.content, revision_path: rev.path };
+      return true;
+    });
+    if (!found) throw new HttpError(404, 'Revision is not among the 100 most recent committed versions of this note.');
+    return found;
   }
 
   private deliveryQueue(offset = 0, limit = 50, after?: { seq: number; id: string }) {
@@ -989,6 +1137,7 @@ export class VaultCoordinator {
         nextSeq,
         at
       );
+      this.supersedeOutbox('attachment', [path]);
       sql.exec(
         `INSERT OR REPLACE INTO index_outbox(seq, path, kind, sha, deleted, attempts, next_retry_at, last_error)
          VALUES (?, ?, 'attachment', ?, 1, 0, 0, NULL)`,
@@ -1206,9 +1355,9 @@ export class VaultCoordinator {
     return { key, checksum, head_seq: headSeq, heads_count: heads.length, operations_count: operations.length };
   }
 
-  private async rebuildFromR2Snapshot(scope: VaultScope, key: string) {
+  private async loadBackupSnapshot(scope: VaultScope, key: string): Promise<BackupSnapshotEnvelope> {
     const expectedPrefix = `${r2Prefix(scope)}/backups/`;
-    if (!key.startsWith(expectedPrefix)) {
+    if (typeof key !== 'string' || !key.startsWith(expectedPrefix)) {
       throw new HttpError(403, 'Snapshot key does not belong to this tenant/vault.');
     }
     const obj = await this.bucket().get(key);
@@ -1224,16 +1373,210 @@ export class VaultCoordinator {
     if (p.tenant_id !== scope.tenantId || p.vault_id !== scope.vaultId) {
       throw new HttpError(403, 'Backup snapshot belongs to a different tenant or vault.');
     }
+    if (!Array.isArray(p.heads) || !Array.isArray(p.operations) || !Number.isInteger(p.head_seq)) {
+      throw new HttpError(503, 'Invalid backup snapshot format.');
+    }
+    return envelope;
+  }
 
-    // Verify all active note heads exist and pass SHA-256 verification in R2 before replacing DO state.
-    for (const head of p.heads) {
-      if (head.kind === 'note' && head.deleted === 0) {
-        await this.readRevisionBlob(scope, head.sha);
+  /** Every R2 object an active head in the snapshot needs, in a stable order. */
+  private restoreTargets(p: BackupSnapshotPayload): HeadRow[] {
+    return p.heads.filter(h => h.deleted === 0 && (h.kind === 'note' || h.kind === 'attachment'));
+  }
+
+  private async verifyRestoreTarget(scope: VaultScope, head: HeadRow) {
+    if (head.kind === 'note') {
+      // Full read + SHA-256 check of the immutable revision.
+      await this.readRevisionBlob(scope, head.sha);
+      return;
+    }
+    if (!VALID_SHA(head.sha)) throw new HttpError(503, `Backup snapshot has an invalid attachment revision for ${head.path}.`);
+    // Attachments can be up to 10 MiB: confirm the content-addressed object exists
+    // with the recorded size (HEAD) instead of downloading every byte.
+    const bucket = this.bucket();
+    let obj = await bucket.head(r2AttachmentKey(scope, head.sha));
+    if (!obj && isDefaultScope(scope)) obj = await bucket.head(`vault/attachments/${head.sha}`);
+    if (!obj) throw new HttpError(503, `Missing R2 attachment blob for ${head.path}. Restore the bucket from backup first.`);
+    if (head.size > 0 && obj.size !== head.size) {
+      throw new HttpError(503, `R2 attachment blob for ${head.path} does not match the snapshot size.`);
+    }
+  }
+
+  private getRestoreJob(): RestoreJob | null {
+    const raw = this.getMeta('restore_job');
+    if (!raw) return null;
+    try {
+      return JSON.parse(raw) as RestoreJob;
+    } catch {
+      return null;
+    }
+  }
+
+  private restoreStatus() {
+    const job = this.getRestoreJob();
+    const lastRaw = this.getMeta('restore_last');
+    const last = lastRaw ? JSON.parse(lastRaw) : null;
+    if (!job) return { status: 'idle' as const, last };
+    return {
+      status: job.status,
+      key: job.key,
+      verified: job.next,
+      total: job.total,
+      started_at: job.started_at,
+      updated_at: job.updated_at,
+      error: job.error ?? null,
+      last,
+    };
+  }
+
+  /**
+   * Starts a rebuild of this coordinator's state from a checksummed R2 backup
+   * snapshot. Before anything is replaced, every R2 object the snapshot's active
+   * heads need (note revisions and attachment blobs) is verified, in pages of
+   * RESTORE_VERIFY_BATCH so the work stays inside Workers Free subrequest limits:
+   * a small snapshot finishes in this request; a large one continues on Durable
+   * Object alarms (and on POST /rebuild-continue) until it applies or fails.
+   *
+   * `indexedPaths` are the paths the search mirror (D1) currently holds; any of
+   * them missing from the snapshot get an index delete queued on apply.
+   */
+  private async rebuildFromR2Snapshot(scope: VaultScope, key: string, indexedPaths?: unknown) {
+    const envelope = await this.loadBackupSnapshot(scope, key);
+    const now = new Date().toISOString();
+    const job: RestoreJob = {
+      key,
+      checksum: envelope.checksum,
+      next: 0,
+      total: this.restoreTargets(envelope.payload).length,
+      status: 'verifying',
+      started_at: now,
+      updated_at: now,
+      transient_failures: 0,
+    };
+    const paths = Array.isArray(indexedPaths)
+      ? [...new Set(indexedPaths.filter((x): x is string => typeof x === 'string' && x.length > 0 && x.length <= 1024))]
+      : [];
+    this.ctx.storage.transactionSync(() => {
+      this.setMeta('restore_job', JSON.stringify(job));
+      // Stored in parts so a large vault's path list stays well under the SQLite row size limit.
+      this.sql().exec("DELETE FROM meta WHERE key LIKE 'restore_indexed_paths%'");
+      const parts: string[][] = [[]];
+      let size = 0;
+      for (const path of paths) {
+        if (size + path.length > 256_000) {
+          parts.push([]);
+          size = 0;
+        }
+        parts[parts.length - 1].push(path);
+        size += path.length + 4;
+      }
+      parts.forEach((part, i) => this.setMeta(`restore_indexed_paths:${i}`, JSON.stringify(part)));
+    });
+    return this.continueRestore(scope, envelope, true);
+  }
+
+  private async continueRestore(scope: VaultScope, preloaded?: BackupSnapshotEnvelope, rethrow = false) {
+    const job = this.getRestoreJob();
+    if (!job || job.status !== 'verifying') return { rebuilt: false as const, ...this.restoreStatus() };
+    const fail = (message: string) => {
+      job.status = 'failed';
+      job.error = message;
+      job.updated_at = new Date().toISOString();
+      this.setMeta('restore_job', JSON.stringify(job));
+    };
+    let envelope: BackupSnapshotEnvelope;
+    try {
+      envelope = preloaded ?? (await this.loadBackupSnapshot(scope, job.key));
+      if (envelope.checksum !== job.checksum) throw new HttpError(503, 'Backup snapshot changed while it was being restored.');
+    } catch (e) {
+      if (e instanceof HttpError) {
+        fail(e.message);
+        if (rethrow) throw e;
+        return { rebuilt: false as const, ...this.restoreStatus() };
+      }
+      return this.retryRestoreLater(job, rethrow, e);
+    }
+    const targets = this.restoreTargets(envelope.payload);
+    const end = Math.min(targets.length, job.next + RESTORE_VERIFY_BATCH);
+    for (let i = job.next; i < end; i++) {
+      try {
+        await this.verifyRestoreTarget(scope, targets[i]);
+      } catch (e) {
+        if (e instanceof HttpError) {
+          fail(e.message);
+          if (rethrow) throw e;
+          return { rebuilt: false as const, ...this.restoreStatus() };
+        }
+        job.next = i;
+        return this.retryRestoreLater(job, rethrow, e);
       }
     }
+    job.next = end;
+    job.transient_failures = 0;
+    job.updated_at = new Date().toISOString();
+    if (end < targets.length) {
+      this.setMeta('restore_job', JSON.stringify(job));
+      await this.ctx.storage.setAlarm(Date.now() + 250);
+      return { rebuilt: false as const, ...this.restoreStatus() };
+    }
+    return this.applyRestore(envelope, job.key);
+  }
 
-    this.ctx.storage.transactionSync(() => {
+  private async retryRestoreLater(job: RestoreJob, rethrow: boolean, err: unknown) {
+    job.transient_failures = (job.transient_failures || 0) + 1;
+    job.updated_at = new Date().toISOString();
+    if (job.transient_failures > RESTORE_MAX_TRANSIENT_RETRIES) {
+      job.status = 'failed';
+      job.error = 'R2 kept failing while verifying the snapshot. Start the rebuild again.';
+      this.setMeta('restore_job', JSON.stringify(job));
+      if (rethrow) throw new HttpError(503, job.error);
+      return { rebuilt: false as const, ...this.restoreStatus() };
+    }
+    this.setMeta('restore_job', JSON.stringify(job));
+    await this.ctx.storage.setAlarm(Date.now() + 30_000);
+    void err;
+    return { rebuilt: false as const, ...this.restoreStatus() };
+  }
+
+  /**
+   * Replaces heads, journal, operations and the index outbox with the snapshot, in
+   * one SQLite transaction.
+   *  - Every device must re-read a full snapshot: the journal is gone and the
+   *    restored heads may be older than what devices already applied. The new head
+   *    is moved strictly past every seq the vault or any device has seen, and
+   *    min_retained_seq is set to it, so every cursor gets 410 cursor_expired and
+   *    the plugin runs snapshot recovery.
+   *  - Active snapshot heads are queued for indexing, and every path the mirror may
+   *    still hold (previous heads, previous queue rows, D1 paths passed in) that is
+   *    not active in the snapshot gets an index delete.
+   */
+  private applyRestore(envelope: BackupSnapshotEnvelope, key: string) {
+    const p = envelope.payload;
+    const indexed: string[] = [];
+    for (const row of this.sql().exec<{ value: string }>("SELECT value FROM meta WHERE key LIKE 'restore_indexed_paths:%'").toArray()) {
+      try { indexed.push(...(JSON.parse(row.value) as string[])); } catch { /* ignore a damaged part */ }
+    }
+    const result = this.ctx.storage.transactionSync(() => {
       const sql = this.sql();
+      const oldHead = this.headSeq();
+      const maxDevice = sql.exec<{ n: number | null }>('SELECT MAX(ack_seq) AS n FROM devices').toArray()[0]?.n ?? 0;
+      const candidates = new Map<string, string>();
+      for (const r of sql.exec<{ path: string; kind: string }>('SELECT path, kind FROM heads WHERE deleted = 0').toArray()) candidates.set(r.path, r.kind);
+      for (const r of sql.exec<{ path: string; old_path: string | null; kind: string }>('SELECT path, old_path, kind FROM index_outbox').toArray()) {
+        if (!candidates.has(r.path)) candidates.set(r.path, r.kind);
+        if (r.old_path && !candidates.has(r.old_path)) candidates.set(r.old_path, 'note');
+      }
+      for (const path of indexed) {
+        if (!candidates.has(path)) candidates.set(path, path.toLowerCase().endsWith('.md') ? 'note' : 'attachment');
+      }
+      const active = new Set<string>();
+      const tombstones = new Map<string, string>();
+      for (const h of p.heads) {
+        if (h.deleted === 0) active.add(h.path);
+        else tombstones.set(h.path, h.sha);
+      }
+      const deletes = [...candidates].filter(([path]) => !active.has(path));
+
       sql.exec('DELETE FROM heads');
       sql.exec('DELETE FROM journal');
       sql.exec('DELETE FROM operations');
@@ -1278,14 +1621,57 @@ export class VaultCoordinator {
           op.at
         );
       }
-      // Advance SQLite sequence so future journal inserts strictly exceed restored head_seq.
-      sql.exec(`INSERT OR REPLACE INTO sqlite_sequence(name, seq) VALUES ('journal', ?)`, p.head_seq);
-      this.setMeta('head_seq', String(p.head_seq));
-      this.setMeta('min_retained_seq', String(p.head_seq));
+      // Index deletes take seqs above everything restored, so they sort after the
+      // restored heads and are never mistaken for an older change.
+      let seq = Math.max(oldHead, p.head_seq, maxDevice);
+      for (const [path, kind] of deletes) {
+        seq++;
+        sql.exec(
+          `INSERT INTO index_outbox(seq, path, kind, sha, deleted, attempts, next_retry_at, last_error)
+           VALUES (?, ?, ?, ?, 1, 0, 0, NULL)`,
+          seq,
+          path,
+          kind,
+          tombstones.get(path) ?? ''
+        );
+      }
+      const newHead = seq + 1;
+      // Future journal inserts must strictly exceed the new head.
+      sql.exec(`DELETE FROM sqlite_sequence WHERE name = 'journal'`);
+      sql.exec(`INSERT INTO sqlite_sequence(name, seq) VALUES ('journal', ?)`, newHead);
+      this.setMeta('head_seq', String(newHead));
+      this.setMeta('min_retained_seq', String(newHead));
       this.setMeta('migrated_from_manifest', `rebuilt:${envelope.checksum.slice(0, 16)}`);
+      sql.exec("DELETE FROM meta WHERE key = 'restore_job' OR key LIKE 'restore_indexed_paths%'");
+      const summary = {
+        rebuilt: true as const,
+        head_seq: newHead,
+        snapshot_head_seq: p.head_seq,
+        min_retained_seq: newHead,
+        heads_count: p.heads.length,
+        operations_count: p.operations.length,
+        verified_objects: this.restoreTargets(p).length,
+        index_deletes_queued: deletes.length,
+      };
+      this.setMeta('restore_last', JSON.stringify({ ...summary, key, applied_at: new Date().toISOString() }));
+      return summary;
     });
+    return result;
+  }
 
-    return { rebuilt: true, head_seq: p.head_seq, heads_count: p.heads.length, operations_count: p.operations.length };
+  /** Continues a paged snapshot restore. Never throws, so the alarm is not retried blindly. */
+  async alarm() {
+    try {
+      this.ensureSchema();
+      const job = this.getRestoreJob();
+      if (!job || job.status !== 'verifying') return;
+      const pinned = this.getMeta('scope');
+      if (!pinned) return;
+      const [tenantId, vaultId] = pinned.split(':');
+      await this.continueRestore(validateScope({ tenantId, vaultId }));
+    } catch {
+      // continueRestore records failures on the job; nothing else to do here.
+    }
   }
 
   private async writeAttachment(
@@ -1355,6 +1741,7 @@ export class VaultCoordinator {
         fingerprint,
         at
       );
+      this.supersedeOutbox('attachment', [path]);
       sql.exec(
         `INSERT OR REPLACE INTO index_outbox(seq, path, kind, sha, deleted, attempts, next_retry_at, last_error)
          VALUES (?, ?, 'attachment', ?, 0, 0, 0, NULL)`,
@@ -1400,7 +1787,7 @@ export class VaultCoordinator {
       }
 
       // Ensure legacy manifest is imported transparently for default scope before serving requests.
-      if (url.pathname !== '/rebuild-snapshot') {
+      if (!url.pathname.startsWith('/rebuild-')) {
         await this.ensureMigrated(scope);
       }
 
@@ -1479,8 +1866,14 @@ export class VaultCoordinator {
         return Response.json(await this.exportSnapshotToR2(scope));
       }
       if (url.pathname === '/rebuild-snapshot' && request.method === 'POST') {
-        const body = (await request.json()) as { key: string };
-        return Response.json(await this.rebuildFromR2Snapshot(scope, body.key));
+        const body = (await request.json()) as { key: string; indexed_paths?: string[] };
+        return Response.json(await this.rebuildFromR2Snapshot(scope, body.key, body.indexed_paths));
+      }
+      if (url.pathname === '/rebuild-continue' && request.method === 'POST') {
+        return Response.json(await this.continueRestore(scope));
+      }
+      if (url.pathname === '/rebuild-status' && request.method === 'GET') {
+        return Response.json(this.restoreStatus());
       }
       if (url.pathname === '/outbox' && request.method === 'GET') {
         const limit = Math.max(1, Math.min(100, Number(url.searchParams.get('limit') || '16')));
@@ -1489,9 +1882,11 @@ export class VaultCoordinator {
         const paused = pausedUntil > now;
         const rows = paused
           ? []
-          : this.sql()
-              .exec('SELECT * FROM index_outbox WHERE attempts < ? AND next_retry_at <= ? ORDER BY seq ASC LIMIT ?', MAX_INDEX_ATTEMPTS, now, limit)
-              .toArray();
+          : this.annotateOutbox(
+              this.sql()
+                .exec<OutboxRow>('SELECT * FROM index_outbox WHERE attempts < ? AND next_retry_at <= ? ORDER BY seq ASC LIMIT ?', MAX_INDEX_ATTEMPTS, now, limit)
+                .toArray()
+            );
         const total = this.sql().exec<{ n: number }>('SELECT COUNT(*) AS n FROM index_outbox WHERE attempts < ?', MAX_INDEX_ATTEMPTS).toArray()[0]?.n ?? 0;
         const deadLetters = this.sql().exec<{ n: number }>('SELECT COUNT(*) AS n FROM index_outbox WHERE attempts >= ?', MAX_INDEX_ATTEMPTS).toArray()[0]?.n ?? 0;
         return Response.json({

@@ -317,6 +317,14 @@ async function syncMirrorFromOutbox(env: Env, vault: DurableVaultClient) {
         await retire(env, item.old_path, true);
         changedPaths.add(item.old_path);
       }
+      if (item.superseded) {
+        // A newer change to this path has been committed since this item was queued
+        // (it is queued or already indexed itself): never apply the older revision.
+        if (item.old_path) estimatedRows += 8;
+        await vault.ackOutbox(item.seq);
+        processed++;
+        continue;
+      }
       if (item.deleted) {
         await retire(env, item.path, true);
       } else if (item.kind === 'attachment') {
@@ -519,6 +527,47 @@ export class MirrorCoordinator {
     }
     return this.queued;
   }
-  async fetch() { try { return Response.json(await this.run()); } catch { return Response.json({ error: 'Mirror refresh failed.' }, { status: 503 }); } }
+  async fetch(request?: Request) {
+    const path = request ? new URL(request.url).pathname : '/sync';
+    if (request && path.startsWith('/setup-seal/')) return this.setupSeal(request, path);
+    try { return Response.json(await this.run()); } catch { return Response.json({ error: 'Mirror refresh failed.' }, { status: 503 }); }
+  }
+  /**
+   * First-run seal arbitration (used only on the 'setup-seal' instance). A Durable
+   * Object handles one event at a time and blockConcurrencyWhile holds others back
+   * across the storage read and write, so the check-and-claim is atomic.
+   * The record is bound to a hash of the deployment's SETUP_CLAIM_TOKEN: changing
+   * that secret is how an owner deliberately restarts first-run setup.
+   */
+  private async setupSeal(request: Request, path: string): Promise<Response> {
+    type Record = { claim_hash: string; config: unknown; at: string };
+    const KEY = 'setup-seal';
+    if (path === '/setup-seal/claim' && request.method === 'POST') {
+      const body = await request.json() as { claim_hash?: string; config?: unknown };
+      const claimHash = body.claim_hash;
+      if (typeof claimHash !== 'string' || !/^[a-f0-9]{64}$/.test(claimHash) || !body.config) return Response.json({ error: 'Invalid claim.' }, { status: 400 });
+      return this.ctx.blockConcurrencyWhile(async () => {
+        const existing = await this.ctx.storage.get<Record>(KEY);
+        if (existing && existing.claim_hash === claimHash) return Response.json({ claimed: false }, { status: 409 });
+        await this.ctx.storage.put(KEY, { claim_hash: claimHash, config: body.config, at: new Date().toISOString() } satisfies Record);
+        return Response.json({ claimed: true });
+      });
+    }
+    if (path === '/setup-seal/state' && request.method === 'GET') {
+      const hash = new URL(request.url).searchParams.get('claim_hash') || '';
+      const existing = await this.ctx.storage.get<Record>(KEY);
+      return Response.json({ config: existing && existing.claim_hash === hash ? existing.config : null });
+    }
+    if (path === '/setup-seal/update' && request.method === 'POST') {
+      const body = await request.json() as { config?: unknown };
+      return this.ctx.blockConcurrencyWhile(async () => {
+        const existing = await this.ctx.storage.get<Record>(KEY);
+        if (!existing || !body.config) return Response.json({ updated: false });
+        await this.ctx.storage.put(KEY, { ...existing, config: body.config });
+        return Response.json({ updated: true });
+      });
+    }
+    return Response.json({ error: 'Not found.' }, { status: 404 });
+  }
   async alarm() { await this.run(); }
 }

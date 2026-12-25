@@ -21,6 +21,8 @@ export interface Env {
   ENABLE_CHATGPT_WRITES?: string;
   UPDATE_CHANNEL?: string;
   DEPLOY_HOOK_URL?: string;
+  /** One-time code required to seal an unconfigured one-click deployment at /setup. */
+  SETUP_CLAIM_TOKEN?: string;
 }
 export interface NoteRow {
   path: string; sha: string; title: string; content: string; properties: string;

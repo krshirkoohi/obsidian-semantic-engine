@@ -30,3 +30,7 @@ Rotating the owner password prevents new connections with that password but does
 Notes can contain prompt injection. They are returned as data, with client instructions to treat them accordingly. This is not a guarantee that every AI client ignores malicious text. Prefer read-only access where writes are unnecessary.
 
 Never disclose private notes or tokens in public issues. Use an available private GitHub reporting channel, or request a private contact without publishing exploit details.
+
+## First-run setup claim
+
+A one-click deployment starts unconfigured until its owner seals it at `/setup`. Sealing requires the deployment's `SETUP_CLAIM_TOKEN` Worker secret (set in the deploy form, in the dashboard, or generated and printed once by `npm run cf:deploy`), compared in constant time and rate-limited, so finding the URL first is not enough to take over a new deployment. Only one seal can win: a Durable Object records the seal atomically before it is copied to KV. Deployments that are already sealed, or configured with Wrangler secrets (`OWNER_PASSWORD`, `SYNC_TOKEN`, `PUBLIC_URL`), never use the claim code. The code is useless once the vault is sealed; it only matters again if the sealed configuration is deliberately removed, in which case set a new `SETUP_CLAIM_TOKEN` to start first-run setup over.
