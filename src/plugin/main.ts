@@ -1,6 +1,6 @@
 import { Notice, Plugin, PluginSettingTab, Setting, TFile, requestUrl, normalizePath, Modal } from 'obsidian';
 import { APP_VERSION, CONFLICT_FOLDER, digest, endpoint, included, includedAttachment, HttpError, type NoteContent, type RemoteAttachment, type RemoteNote } from '../shared';
-import { conflictSourcePath, emptyState, syncVault, syncVaultDelta, deliveryReceipt, type Delivery, type DeltaRemoteVault, type LocalVault, type RemoteVault, type SyncProgress, type SyncState } from './sync';
+import { conflictSourcePath, emptyState, syncVault, syncVaultDelta, sweepDeliveries, type DeliveryPage, type DeliveryQuery, type ReceiptMark, type DeltaRemoteVault, type LocalVault, type RemoteVault, type SyncProgress, type SyncState } from './sync';
 import { loadPersistedState, savePersistedState } from './state-store';
 import { attachmentConflictPath, emptyAttachmentState, syncAttachments, type AttachmentSyncState, type LocalBinaryVault, type RemoteBinaryVault } from './attachments';
 import { applyPluginUpdate, checkLatestPluginRelease, type UpdateCheckResult } from './updater';
@@ -11,6 +11,8 @@ interface CloudStatus {
   last_complete?: { at?: string };
   last_error?: { message?: string; at?: string };
   errors?: { path: string; error: string }[];
+  dead_letter_count?: number;
+  index_paused?: { reason?: string; until?: string | null; message?: string } | null;
 }
 const defaults: Settings = { server: '', enabled: false, intervalSeconds: 60 };
 
@@ -393,33 +395,26 @@ export default class SemanticEnginePlugin extends Plugin {
   private async acknowledgeDeliveries() {
     const device = this.deviceId();
     const cacheKey = this.stateKey() + ':receipts';
+    const markKey = this.stateKey() + ':receipt-mark';
     const rawSent = this.app.loadLocalStorage(cacheKey);
     const sent = (rawSent && typeof rawSent === 'object' ? rawSent : {}) as Record<string, string>;
-    const activeIds = new Set<string>();
-    let offset: number | null = 0, ackFailures = 0;
-    do {
-      const page: { deliveries?: Delivery[]; next_offset?: number | null } = await this.api('/api/deliveries?offset=' + offset);
-      if (!Array.isArray(page.deliveries)) throw new HttpError(502, 'Unexpected delivery queue response.');
-      for (const item of page.deliveries) {
-        activeIds.add(item.id);
-        if (sent[item.id] === 'applied') continue;
-        const status = await deliveryReceipt(this.local(), this.state, item);
-        if (!status || sent[item.id] === status) continue;
-        try {
-          await this.api('/api/ack', 'POST', { operation_id: item.id, device_id: device, sha: item.sha, status });
-          sent[item.id] = status;
-          this.app.saveLocalStorage(cacheKey, sent);
-        } catch { ackFailures++; }
-      }
-      offset = page.next_offset ?? null;
-    } while (offset !== null);
-    // Prune superseded operation IDs so mobile localStorage stays bounded.
-    let pruned = false;
-    for (const id of Object.keys(sent)) {
-      if (!activeIds.has(id)) { delete sent[id]; pruned = true; }
-    }
-    if (pruned) this.app.saveLocalStorage(cacheKey, sent);
-    return ackFailures;
+    const rawMark = this.app.loadLocalStorage(markKey) as ReceiptMark | null;
+    const mark = rawMark && typeof rawMark === 'object' && Number.isInteger(rawMark.seq) && typeof rawMark.id === 'string' ? rawMark : null;
+    const result = await sweepDeliveries({
+      fetchPage: (q: DeliveryQuery) => this.api<DeliveryPage>('after' in q
+        ? `/api/deliveries?after_seq=${q.after.seq}&after_id=${encodeURIComponent(q.after.id)}`
+        : `/api/deliveries?offset=${q.offset}`),
+      ack: async (item, status) => {
+        await this.api('/api/ack', 'POST', { operation_id: item.id, device_id: device, sha: item.sha, status });
+      },
+      local: this.local(),
+      state: this.state,
+      sent,
+      mark,
+    });
+    this.app.saveLocalStorage(cacheKey, result.sent);
+    this.app.saveLocalStorage(markKey, result.mark);
+    return result.ackFailures;
   }
 
   private async folders(path: string) {
@@ -531,7 +526,7 @@ export default class SemanticEnginePlugin extends Plugin {
     let progressNotice: Notice | null = null;
     let lastNoticeAt = 0;
     try {
-      const config = await this.api<{ excluded_prefixes?: string[]; delivery_receipts?: boolean; attachments?: boolean; delta_sync?: boolean; sync_limits?: { max_push_batch?: number; max_delta_limit?: number; max_snapshot_limit?: number } }>('/api/config');
+      const config = await this.api<{ excluded_prefixes?: string[]; delivery_receipts?: boolean; attachments?: boolean; delta_sync?: boolean; sync_limits?: { max_push_batch?: number; max_push_bytes?: number; max_delta_limit?: number; max_snapshot_limit?: number } }>('/api/config');
       if (!Array.isArray(config.excluded_prefixes)) throw new HttpError(502, 'Unexpected configuration response (check Wi-Fi sign-in). Your notes remain safe on this device.');
       this.excluded = config.excluded_prefixes;
       const result = config.delta_sync
@@ -544,6 +539,7 @@ export default class SemanticEnginePlugin extends Plugin {
             this.excluded,
             {
               maxPushBatch: config.sync_limits?.max_push_batch,
+              maxPushBytes: config.sync_limits?.max_push_bytes,
               maxDeltaLimit: config.sync_limits?.max_delta_limit,
               maxSnapshotLimit: config.sync_limits?.max_snapshot_limit,
               forceReconcile: notify,
@@ -578,16 +574,28 @@ export default class SemanticEnginePlugin extends Plugin {
       this.lastSkippedAttachments = attSkipped;
       if (result.pushed || result.deleted || attPushed || attDeleted) await this.api('/api/sync', 'POST', {});
       let receiptPending = false;
-      if (config.delivery_receipts) {
+      // With delta sync the device cursor (POST /api/sync/cursor) already proves which
+      // revisions this device has pulled, so the per-operation receipt sweep is skipped.
+      if (config.delivery_receipts && !config.delta_sync) {
         try { receiptPending = (await this.acknowledgeDeliveries()) > 0; } catch { receiptPending = true; }
       }
       this.lastSyncAt = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-      this.lastError = result.transient.length ? `${result.transient.length} note(s) waiting for stable connection.` : null;
+      const tooLarge = (result as { tooLarge?: string[] }).tooLarge?.length ?? 0;
+      const serverBusy = Boolean((result as { serverBusy?: boolean }).serverBusy);
+      this.lastError = result.transient.length
+        ? serverBusy
+          ? `${result.transient.length} note(s) queued: the server is busy or rate-limited and will be retried.`
+          : `${result.transient.length} note(s) waiting for stable connection.`
+        : null;
       this.setStatus(
         result.conflicts.length
-          ? `${result.conflicts.length} notes need attention`
+          ? tooLarge === result.conflicts.length
+            ? `${tooLarge} note(s) too large to sync (over 256 KB)`
+            : `${result.conflicts.length} notes need attention`
           : result.transient.length
-            ? 'Waiting for connection (saved locally)'
+            ? serverBusy
+              ? 'Server busy, retrying soon (saved locally)'
+              : 'Waiting for connection (saved locally)'
             : receiptPending
               ? 'Synced (receipts pending)'
               : 'Synced'
@@ -617,6 +625,10 @@ export default class SemanticEnginePlugin extends Plugin {
 
   async fetchCloudStatus(): Promise<CloudStatus> {
     return this.api<CloudStatus>('/api/status');
+  }
+
+  async retryDeadLetters(): Promise<{ retried: number }> {
+    return this.api<{ retried: number }>('/api/index/retry', 'POST', {});
   }
 
   async checkForPluginUpdate(): Promise<UpdateCheckResult> {
@@ -807,6 +819,21 @@ class StatusModal extends Modal {
       });
       if (cloud.last_complete?.at) cloudEl.createEl('p', { text: `Last complete index: ${cloud.last_complete.at}`, cls: 'semantic-engine-muted' });
       if (cloud.last_error?.message) cloudEl.createEl('p', { text: `Cloud error: ${cloud.last_error.message}`, cls: 'semantic-engine-error' });
+      if (cloud.index_paused?.message) cloudEl.createEl('p', { text: cloud.index_paused.message, cls: 'semantic-engine-muted' });
+      if (cloud.dead_letter_count) {
+        cloudEl.createEl('p', { text: `${cloud.dead_letter_count} note(s) stopped retrying after repeated indexing failures.`, cls: 'semantic-engine-error' });
+        const retryBtn = cloudEl.createEl('button', { text: 'Retry failed notes' });
+        retryBtn.addEventListener('click', async () => {
+          retryBtn.disabled = true;
+          try {
+            const r = await this.plugin.retryDeadLetters();
+            new Notice(`Semantic Engine: ${r.retried} note(s) queued for indexing again.`);
+          } catch (e) {
+            new Notice(e instanceof Error ? e.message : 'Could not retry failed notes.');
+          }
+          await this.render();
+        });
+      }
       const details = cloudEl.createEl('details');
       details.createEl('summary', { text: 'Technical details' });
       details.createEl('pre', { text: JSON.stringify(cloud, null, 2), cls: 'semantic-engine-status' });

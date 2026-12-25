@@ -166,7 +166,9 @@ export class R2Vault {
     }
     return this.change(input.path,input.kind==='delete'?null:content,input.expected,{id:input.id,fingerprint});
   }
-  async deliveryQueue(offset=0,limit=50): Promise<{deliveries: Delivery[]; next_offset:number|null}> {
+  async deliveryQueue(offset=0,limit=50,_after?:{seq:number;id:string}): Promise<{deliveries: Delivery[]; next_offset:number|null}> {
+    // Legacy manifest backend: OFFSET paging only. Clients detect the missing
+    // next_after_seq and fall back to a full sweep.
     const {manifest}=await this.snapshot();
     const current=Object.values(manifest.operations || {}).filter(op=>manifest.heads[op.path]?.sha===op.sha && included(op.path,this.excluded));
     return {deliveries:current.slice(offset,offset+limit).map(({id,path,sha,deleted})=>({id,path,sha,deleted})),next_offset:offset+limit<current.length?offset+limit:null};

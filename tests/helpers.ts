@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { readFile,mkdir } from 'node:fs/promises';
 export const ORIGIN='https://engine.example',SYNC_TOKEN='sync-test-'.repeat(8),PASSWORD='owner-test-'.repeat(8);
 export const hash=(s:string)=>createHash('sha1').update(s).digest('hex');
-export async function harness(backend: "github" | "r2" = "github", extraBindings: Record<string, string> = {}) {
+export async function harness(backend: "github" | "r2" = "github", extraBindings: Record<string, string> = {}, opts: { migrations?: number } = {}) {
   await mkdir('dist',{recursive:true});
   await build({entryPoints:['src/worker/index.ts'],outfile:'dist/test-worker.mjs',bundle:true,platform:'browser',format:'esm',target:'es2022',external:['cloudflare:workers','node:*'],conditions:['workerd','worker','browser']});
   const notes=new Map<string,string>(),blobs=new Map<string,string>();let commit=0,isPrivate=true,truncated=false;
@@ -37,9 +37,16 @@ export async function harness(backend: "github" | "r2" = "github", extraBindings
   // D1 exec requires one SQL statement per line, including triggers.
   await db.exec(schema.replace(/CREATE TRIGGER[\s\S]*?END;/g,s=>s.replace(/\n/g,' ')).replace(/CREATE TABLE[\s\S]*?\);/g,s=>s.replace(/\n/g,' ')));
   await db.exec(schema2.split('\n').filter(l=>l.trim()&&!l.trim().startsWith('--')).join('\n'));
+  if((opts.migrations??3)>=3)await applyMigration(db,'migrations/0003_link_lookup_index.sql');
   const bindings=await mf.getBindings();
   const call=(path:string,init:RequestInit={})=>mf.dispatchFetch(ORIGIN+path,init as any);
   const api=(path:string,method='GET',body?:unknown)=>call(path,{method,headers:{Authorization:`Bearer ${SYNC_TOKEN}`,'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});
   const sync=async()=>{const id=(bindings.MIRROR as any).idFromName('vault');const result=await (bindings.MIRROR as any).get(id).fetch('https://mirror.internal/sync');return result.json();};
   return {mf,db,bindings,notes,update,call,api,sync,private(value:boolean){isPrivate=value;},truncate(value:boolean){truncated=value;},close:()=>mf.dispose()};
+}
+
+// Applies a migration whose statements are one per line (comments allowed).
+export async function applyMigration(db: D1Database, file: string) {
+  const sql=await readFile(file,'utf8');
+  await db.exec(sql.split('\n').filter(l=>l.trim()&&!l.trim().startsWith('--')).join('\n'));
 }
