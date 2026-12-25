@@ -1,6 +1,13 @@
 export const APP_VERSION = '0.4.2';
 export const MAX_NOTE_BYTES = 256 * 1024;
 export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+// Delta push batches are sized by their serialized JSON, not just by operation count,
+// so a batch of large notes cannot exceed the request body cap and loop on 413.
+export const PUSH_BATCH_TARGET_BYTES = 450 * 1024;
+// The server accepts any batch up to this size. It must admit one maximum-size note
+// sent alone in the worst case: notes are capped at MAX_NOTE_BYTES UTF-16 code units,
+// and JSON escaping can expand one unit to six bytes (control characters as \u00XX).
+export const MAX_PUSH_BODY_BYTES = MAX_NOTE_BYTES * 6 + 16 * 1024;
 export const CONFLICT_FOLDER = 'Semantic Engine Conflicts';
 export class HttpError extends Error {
   constructor(public status: number, message: string) { super(message); }
