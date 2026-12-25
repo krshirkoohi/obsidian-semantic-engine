@@ -2,6 +2,14 @@
 
 Plain-English summary of each release.
 
+## Unreleased
+
+- **Delivery receipts no longer sweep the whole vault:** With delta sync on, the plugin skips the per-operation receipt sweep, since the device cursor already proves delivery; operation status now counts a device whose cursor has passed the operation as delivered (`cursor_devices`). Without delta sync, the queue is read by `(seq, op_id)` from a per-device last-receipt mark instead of `OFFSET` (`/api/deliveries?after_seq=&after_id=`; older servers still get offset paging). The vault coordinator adds an `operations(seq, op_id)` index through a versioned, additive Durable Object schema migration (`schema_version` 2 in `/stats`), and daily maintenance prunes receipts for superseded operations.
+- **Concurrent edits from other devices are no longer skipped:** After a push the cursor stays where the last pull left it instead of jumping to the device's own sequence number, so edits another device committed during the push are pulled on the next sync. Replayed own events are no-ops.
+- **Push batches sized by bytes:** The plugin builds push batches of up to about 450 KB of serialized JSON (and at most 20 operations); a larger note is sent alone. The server's push body cap now admits a single maximum-size note in the worst JSON-escaping case and advertises `max_push_bytes`. A `413` is a per-note error (the note stays queued locally) instead of an endless retry, notes over 256 KB are flagged before upload, and the status line says "too large to sync" or "Server busy" instead of "Waiting for connection".
+- **Quota and outage errors no longer dead-letter notes:** Cloudflare quota exhaustion pauses indexing until the 00:00 UTC reset, and rate limits or 5xx errors pause it until the next run, without spending any of a note's five attempts. `POST /api/index/retry` (device sync token) re-queues dead-lettered notes, the plugin's status window has a matching "Retry failed notes" button, and `mirrorStatus` reports `dead_letter_count` and `index_paused`.
+- **Cheaper link resolution and status:** New D1 migration `0003_link_lookup_index.sql` adds an indexed `notes.basename` column (a virtual generated column, so existing rows are covered) and a trigger-maintained `note_aliases` table backfilled from existing notes. Link resolution uses these indexed lookups instead of `LIKE '%…%'` full scans, falling back to the old query if the migration has not been applied yet. Active-note and chunk counts are kept as running totals in `state`, updated in the same D1 transaction as each change and recalibrated once per UTC day, instead of `COUNT(*)` on every search, status call and idle run.
+
 ## 0.4.2
 
 - **Safer setup import:** The browser wizard and server now accept only Markdown, plain text and HTML note exports. PDFs and other binary files are rejected instead of being indexed as raw text. Sync PDFs and images through Obsidian attachments instead, where only filename and type are searchable.

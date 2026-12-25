@@ -237,7 +237,29 @@ export class VaultCoordinator {
       );
       CREATE INDEX IF NOT EXISTS index_outbox_retry_idx ON index_outbox(next_retry_at, seq);
     `);
+    this.migrateSchema();
     this.schemaReady = true;
+  }
+
+  /**
+   * Versioned, additive schema migrations for existing Durable Object databases.
+   * Each step only adds structures (IF NOT EXISTS) and runs once, inside a
+   * transaction, so deployed vaults keep every row and a failed step retries.
+   */
+  private migrateSchema() {
+    const sql = this.sql();
+    const current = Number(this.getMeta('schema_version') || '1');
+    const steps: Array<[number, () => void]> = [
+      // v2: keyset paging of the delivery queue by (seq, op_id) instead of OFFSET scans.
+      [2, () => sql.exec('CREATE INDEX IF NOT EXISTS operations_seq_idx ON operations(seq, op_id)')],
+    ];
+    for (const [version, apply] of steps) {
+      if (current >= version) continue;
+      this.ctx.storage.transactionSync(() => {
+        apply();
+        this.setMeta('schema_version', String(version));
+      });
+    }
   }
 
   private getMeta(key: string): string | null {
@@ -774,15 +796,45 @@ export class VaultCoordinator {
     throw new HttpError(404, 'Revision is not among the 100 most recent committed versions of this note.');
   }
 
-  private deliveryQueue(offset = 0, limit = 50) {
-    const safeOffset = Math.max(0, Math.floor(offset || 0));
+  private deliveryQueue(offset = 0, limit = 50, after?: { seq: number; id: string }) {
     const safeLimit = Math.max(1, Math.min(200, Math.floor(limit || 50)));
+    if (after) {
+      // Keyset paging from the device's last-receipt mark: reads only rows after it
+      // through operations_seq_idx instead of re-scanning the queue with OFFSET.
+      const afterSeq = Math.max(0, Math.floor(after.seq || 0));
+      const afterId = String(after.id || '');
+      const rows = this.sql()
+        .exec<{ op_id: string; seq: number; path: string; sha: string; deleted: number }>(
+          `SELECT o.op_id, o.seq, o.path, o.sha, o.deleted
+           FROM operations o
+           JOIN heads h ON h.path = o.path AND h.kind = 'note' AND h.sha = o.sha
+           WHERE o.seq >= ? AND (o.seq > ? OR o.op_id > ?)
+           ORDER BY o.seq ASC, o.op_id ASC
+           LIMIT ?`,
+          afterSeq,
+          afterSeq,
+          afterId,
+          safeLimit + 1
+        )
+        .toArray();
+      const hasMore = rows.length > safeLimit;
+      const raw = rows.slice(0, safeLimit);
+      const last = raw[raw.length - 1];
+      return {
+        deliveries: raw.filter(r => included(r.path, this.excluded)).map(r => ({ id: r.op_id, seq: r.seq, path: r.path, sha: r.sha, deleted: r.deleted === 1 })),
+        next_offset: null,
+        next_after_seq: last ? last.seq : afterSeq,
+        next_after_id: last ? last.op_id : afterId,
+        has_more: hasMore,
+      };
+    }
+    const safeOffset = Math.max(0, Math.floor(offset || 0));
     const rows = this.sql()
-      .exec<{ op_id: string; path: string; sha: string; deleted: number }>(
-        `SELECT o.op_id, o.path, o.sha, o.deleted
+      .exec<{ op_id: string; seq: number; path: string; sha: string; deleted: number }>(
+        `SELECT o.op_id, o.seq, o.path, o.sha, o.deleted
          FROM operations o
          JOIN heads h ON h.path = o.path AND h.kind = 'note' AND h.sha = o.sha
-         ORDER BY o.seq ASC
+         ORDER BY o.seq ASC, o.op_id ASC
          LIMIT ? OFFSET ?`,
         safeLimit + 1,
         safeOffset
@@ -794,6 +846,28 @@ export class VaultCoordinator {
       deliveries: page.map(r => ({ id: r.op_id, path: r.path, sha: r.sha, deleted: r.deleted === 1 })),
       next_offset: hasMore ? safeOffset + safeLimit : null,
     };
+  }
+
+  /**
+   * Receipts only matter while their operation is still the current head revision.
+   * Remove receipts for superseded or vanished operations in bounded passes.
+   */
+  private pruneReceipts(limit = 5000) {
+    const sql = this.sql();
+    const before = sql.exec<{ n: number }>('SELECT COUNT(*) AS n FROM receipts').toArray()[0]?.n ?? 0;
+    if (!before) return 0;
+    sql.exec(
+      `DELETE FROM receipts WHERE rowid IN (
+         SELECT r.rowid FROM receipts r
+         LEFT JOIN operations o ON o.op_id = r.op_id
+         LEFT JOIN heads h ON h.path = o.path AND h.kind = 'note' AND h.sha = o.sha
+         WHERE h.path IS NULL
+         LIMIT ?
+       )`,
+      Math.max(1, Math.floor(limit))
+    );
+    const after = sql.exec<{ n: number }>('SELECT COUNT(*) AS n FROM receipts').toArray()[0]?.n ?? 0;
+    return before - after;
   }
 
   private updateCursor(deviceId: string, ackSeq: number) {
@@ -1083,6 +1157,14 @@ export class VaultCoordinator {
       if (r.status === 'conflict') conflicts.add(r.device_id);
     }
     const conflictDevices = [...conflicts].filter(d => !applied.has(d));
+    // Delta-sync devices do not post per-operation receipts: a device cursor at or
+    // past this operation's seq proves the device pulled it.
+    const cursorDevices = this.sql()
+      .exec<{ device_id: string }>('SELECT device_id FROM devices WHERE ack_seq >= ?', op.seq)
+      .toArray()
+      .map(d => d.device_id)
+      .filter(d => !applied.has(d) && !conflicts.has(d));
+    for (const d of cursorDevices) applied.add(d);
     return {
       id: op.op_id,
       seq: op.seq,
@@ -1094,6 +1176,7 @@ export class VaultCoordinator {
       current,
       delivery: !current ? 'superseded' : conflictDevices.length ? 'conflict' : applied.size ? 'acknowledged' : 'pending',
       applied_devices: [...applied],
+      cursor_devices: cursorDevices,
       conflict_devices: conflictDevices,
     };
   }
@@ -1299,7 +1382,8 @@ export class VaultCoordinator {
       backup = { key: snap.key, checksum: snap.checksum, head_seq: snap.head_seq };
     }
     const compacted = due ? this.compactJournal(30, 50000, nowMs) : { compacted: 0, min_retained_seq: Number(this.getMeta('min_retained_seq') || '0') };
-    return { ran_backup: backup !== null, backup, compacted };
+    const receiptsPruned = due ? this.pruneReceipts() : 0;
+    return { ran_backup: backup !== null, backup, compacted, receipts_pruned: receiptsPruned };
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -1341,7 +1425,9 @@ export class VaultCoordinator {
         return Response.json(await this.readRevision(scope, url.searchParams.get('path') || '', url.searchParams.get('sha') || ''));
       }
       if (url.pathname === '/deliveries' && request.method === 'GET') {
-        return Response.json(this.deliveryQueue(Number(url.searchParams.get('offset') || '0'), Number(url.searchParams.get('limit') || '50')));
+        const afterSeq = url.searchParams.get('after_seq');
+        const after = afterSeq !== null ? { seq: Number(afterSeq), id: url.searchParams.get('after_id') || '' } : undefined;
+        return Response.json(this.deliveryQueue(Number(url.searchParams.get('offset') || '0'), Number(url.searchParams.get('limit') || '50'), after));
       }
       if (url.pathname === '/cursor' && request.method === 'POST') {
         const body = (await request.json()) as { device_id: string; ack_seq: number };
@@ -1399,12 +1485,23 @@ export class VaultCoordinator {
       if (url.pathname === '/outbox' && request.method === 'GET') {
         const limit = Math.max(1, Math.min(100, Number(url.searchParams.get('limit') || '16')));
         const now = Date.now();
-        const rows = this.sql()
-          .exec('SELECT * FROM index_outbox WHERE attempts < ? AND next_retry_at <= ? ORDER BY seq ASC LIMIT ?', MAX_INDEX_ATTEMPTS, now, limit)
-          .toArray();
+        const pausedUntil = Number(this.getMeta('index_paused_until') || '0');
+        const paused = pausedUntil > now;
+        const rows = paused
+          ? []
+          : this.sql()
+              .exec('SELECT * FROM index_outbox WHERE attempts < ? AND next_retry_at <= ? ORDER BY seq ASC LIMIT ?', MAX_INDEX_ATTEMPTS, now, limit)
+              .toArray();
         const total = this.sql().exec<{ n: number }>('SELECT COUNT(*) AS n FROM index_outbox WHERE attempts < ?', MAX_INDEX_ATTEMPTS).toArray()[0]?.n ?? 0;
         const deadLetters = this.sql().exec<{ n: number }>('SELECT COUNT(*) AS n FROM index_outbox WHERE attempts >= ?', MAX_INDEX_ATTEMPTS).toArray()[0]?.n ?? 0;
-        return Response.json({ items: rows, total_pending: total, dead_letter_count: deadLetters, head_seq: this.headSeq() });
+        return Response.json({
+          items: rows,
+          total_pending: total,
+          dead_letter_count: deadLetters,
+          head_seq: this.headSeq(),
+          paused_until: paused ? pausedUntil : null,
+          pause_reason: paused ? this.getMeta('index_pause_reason') : null,
+        });
       }
       if (url.pathname === '/outbox/ack' && request.method === 'POST') {
         const body = (await request.json()) as { seq: number };
@@ -1412,8 +1509,15 @@ export class VaultCoordinator {
         return Response.json({ acked: true });
       }
       if (url.pathname === '/outbox/fail' && request.method === 'POST') {
-        const body = (await request.json()) as { seq: number; error: string };
+        const body = (await request.json()) as { seq: number; error: string; transient?: boolean };
         const row = this.sql().exec<{ attempts: number }>('SELECT attempts FROM index_outbox WHERE seq = ?', body.seq).toArray()[0];
+        const message = String(body.error || 'Index failed').slice(0, 200);
+        if (body.transient) {
+          // Quota, rate-limit and 5xx failures say nothing about the note itself: keep
+          // the attempt count (and so the dead-letter budget) untouched.
+          this.sql().exec('UPDATE index_outbox SET last_error = ? WHERE seq = ?', message, body.seq);
+          return Response.json({ attempts: row?.attempts ?? 0, dead_lettered: false, transient: true, next_retry_at: null });
+        }
         const attempts = (row?.attempts ?? 0) + 1;
         const deadLettered = attempts >= MAX_INDEX_ATTEMPTS;
         const backoffMs = Math.min(300_000, Math.pow(2, Math.min(attempts, 6)) * 5_000);
@@ -1422,10 +1526,28 @@ export class VaultCoordinator {
           'UPDATE index_outbox SET attempts = ?, next_retry_at = ?, last_error = ? WHERE seq = ?',
           attempts,
           nextRetryAt,
-          String(body.error || 'Index failed').slice(0, 200),
+          message,
           body.seq
         );
         return Response.json({ attempts, dead_lettered: deadLettered, next_retry_at: nextRetryAt });
+      }
+      if (url.pathname === '/outbox/pause' && request.method === 'POST') {
+        const body = (await request.json()) as { until: number; reason?: string };
+        const until = Math.max(0, Math.floor(Number(body.until) || 0));
+        this.setMeta('index_paused_until', String(until));
+        this.setMeta('index_pause_reason', String(body.reason || 'paused').slice(0, 200));
+        return Response.json({ paused_until: until });
+      }
+      if (url.pathname === '/outbox/retry-dead' && request.method === 'POST') {
+        const retried = this.ctx.storage.transactionSync(() => {
+          const sql = this.sql();
+          const n = sql.exec<{ n: number }>('SELECT COUNT(*) AS n FROM index_outbox WHERE attempts >= ?', MAX_INDEX_ATTEMPTS).toArray()[0]?.n ?? 0;
+          sql.exec('UPDATE index_outbox SET attempts = 0, next_retry_at = 0, last_error = NULL WHERE attempts >= ?', MAX_INDEX_ATTEMPTS);
+          // An explicit retry also lifts a quota pause; a still-exhausted quota just pauses again.
+          sql.exec("DELETE FROM meta WHERE key IN ('index_paused_until', 'index_pause_reason')");
+          return n;
+        });
+        return Response.json({ retried });
       }
       if (url.pathname === '/maintenance' && request.method === 'POST') {
         const body = (await request.json().catch(() => ({}))) as { force?: boolean; now_ms?: number };
@@ -1446,6 +1568,8 @@ export class VaultCoordinator {
           dead_letter_count: deadLetters,
           last_backup_at: this.getMeta('last_backup_at'),
           last_backup_seq: Number(this.getMeta('last_backup_seq') || '0'),
+          schema_version: Number(this.getMeta('schema_version') || '1'),
+          index_paused_until: Number(this.getMeta('index_paused_until') || '0') > Date.now() ? Number(this.getMeta('index_paused_until')) : null,
         });
       }
       if (url.pathname === '/attachment' && request.method === 'PUT') {

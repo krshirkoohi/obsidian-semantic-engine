@@ -36,8 +36,73 @@ async function recordWrites(env: Env, rows: number) {
 // Rough rows written per indexed chunk: chunks row + 2 indexes, FTS5 trigger
 // shadow rows, vector_gc insert/delete, and the matching deletes on reindex.
 const ROWS_PER_CHUNK = 12;
+
+// Running counts of active notes and stored chunks, kept in `state` so status and
+// idle mirror runs never COUNT(*) the whole table (each COUNT reads every row on D1).
+// Every statement that changes notes/chunks is paired, in the same D1 batch (one
+// transaction), with an adjustment computed from the rows it is about to touch, so
+// the counts cannot drift from a partial write. They are recalibrated with a real
+// COUNT at most once per UTC day as a safety net for writes from older Worker versions.
+const COUNT_NOTES = 'count:notes_active', COUNT_CHUNKS = 'count:chunks', COUNT_DAY = 'count:day';
+const adjustChunks = (env: Env, path: string, newChunks: number) =>
+  env.DB.prepare('UPDATE state SET value=CAST(CAST(value AS INTEGER) + ? - (SELECT COUNT(*) FROM chunks WHERE path=?) AS TEXT) WHERE key=?').bind(newChunks, path, COUNT_CHUNKS);
+const adjustNotes = (env: Env, path: string, nowActive: 0 | 1) =>
+  env.DB.prepare('UPDATE state SET value=CAST(CAST(value AS INTEGER) + ? - (SELECT COUNT(*) FROM notes WHERE path=? AND active=1) AS TEXT) WHERE key=?').bind(nowActive, path, COUNT_NOTES);
+async function recalibrateCounts(env: Env) {
+  const day = utcDay();
+  await env.DB.batch([
+    env.DB.prepare('INSERT OR REPLACE INTO state(key,value) SELECT ?, CAST(COUNT(*) AS TEXT) FROM notes WHERE active=1').bind(COUNT_NOTES),
+    env.DB.prepare('INSERT OR REPLACE INTO state(key,value) SELECT ?, CAST(COUNT(*) AS TEXT) FROM chunks').bind(COUNT_CHUNKS),
+    env.DB.prepare('INSERT OR REPLACE INTO state(key,value) VALUES (?,?)').bind(COUNT_DAY, JSON.stringify(day)),
+  ]);
+}
+function countsFromRows(rows: { key: string; value: string }[]): { notes: number; chunks: number } | null {
+  const m = new Map(rows.map(r => [r.key, r.value]));
+  if (m.get(COUNT_DAY) !== JSON.stringify(utcDay()) || !m.has(COUNT_NOTES) || !m.has(COUNT_CHUNKS)) return null;
+  return { notes: Math.max(0, Number(m.get(COUNT_NOTES)) || 0), chunks: Math.max(0, Number(m.get(COUNT_CHUNKS)) || 0) };
+}
+export async function indexCounts(env: Env): Promise<{ notes: number; chunks: number }> {
+  const rows = await env.DB.prepare('SELECT key,value FROM state WHERE key IN (?,?,?)').bind(COUNT_NOTES, COUNT_CHUNKS, COUNT_DAY).all<{ key: string; value: string }>();
+  const cached = countsFromRows(rows.results);
+  if (cached) return cached;
+  try {
+    await recalibrateCounts(env);
+  } catch {
+    // D1 refused the write (e.g. daily write limit): serve the last known counts.
+    const m = new Map(rows.results.map(r => [r.key, Number(r.value) || 0]));
+    return { notes: m.get(COUNT_NOTES) ?? 0, chunks: m.get(COUNT_CHUNKS) ?? 0 };
+  }
+  const again = await env.DB.prepare('SELECT key,value FROM state WHERE key IN (?,?,?)').bind(COUNT_NOTES, COUNT_CHUNKS, COUNT_DAY).all<{ key: string; value: string }>();
+  return countsFromRows(again.results) ?? { notes: 0, chunks: 0 };
+}
+
+/**
+ * How an indexing failure should be treated. Quota exhaustion and rate limits or
+ * server errors describe the platform, not the note, so they must never spend the
+ * note's dead-letter attempts: quota pauses until the next 00:00 UTC reset, and
+ * 429/5xx pause until the next mirror run.
+ */
+export type IndexErrorKind = 'quota' | 'transient' | 'permanent';
+export function classifyIndexError(err: unknown): IndexErrorKind {
+  const status = typeof (err as { status?: unknown })?.status === 'number' ? (err as { status: number }).status : 0;
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  if (/missing r2 revision|note was deleted|too large|yaml|invalid shape/i.test(msg)) return 'permanent';
+  if (/daily (free )?(allocation|limit)|neurons|quota|exceeded (your|the|its)? ?(daily|free|plan|usage|row|write|read)|usage limit|(4006|3036|7500)|vector(s|ize)? (limit|capacity)/i.test(msg)) return 'quota';
+  if (status === 429 || status >= 500) return 'transient';
+  if (/429|too many requests|rate.?limit|50[0-9]|internal (server )?error|service unavailable|bad gateway|temporar(il)?y|timed? ?out|timeout|network|overloaded|try again|econnreset|fetch failed|outage/i.test(msg)) return 'transient';
+  return 'permanent';
+}
+function nextUtcMidnight(now = Date.now()): number {
+  const d = new Date(now);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1);
+}
+export async function clearIndexPause(env: Env) {
+  try { await env.DB.prepare("DELETE FROM state WHERE key='index_paused'").run(); } catch {}
+}
 async function retire(env: Env, path: string, remove: boolean) {
   await env.DB.batch([
+    adjustChunks(env, path, 0),
+    adjustNotes(env, path, 0),
     env.DB.prepare('INSERT OR IGNORE INTO vector_gc(id) SELECT id FROM chunks WHERE path=?').bind(path),
     env.DB.prepare('DELETE FROM chunks WHERE path=?').bind(path),
     env.DB.prepare('DELETE FROM raw_links WHERE source=?').bind(path),
@@ -58,6 +123,8 @@ async function indexNote(env: Env, path: string, sha: string, commit: string, co
   }
   const storedContent = storeContent ? content : '';
   const queries = [
+    adjustChunks(env, path, parsed.chunks.length),
+    adjustNotes(env, path, 1),
     env.DB.prepare('INSERT OR IGNORE INTO vector_gc(id) SELECT id FROM chunks WHERE path=?').bind(path),
     env.DB.prepare('DELETE FROM chunks WHERE path=?').bind(path),
     env.DB.prepare(`INSERT OR REPLACE INTO notes(path,sha,source_commit,title,content,properties,tags,aliases,date,date_source,indexed_at,active) VALUES(?,?,?,?,?,?,?,?,?,?,?,1)`).bind(path, sha, commit, parsed.title, storedContent, JSON.stringify(parsed.properties), JSON.stringify(parsed.tags), JSON.stringify(parsed.aliases), parsed.date, parsed.dateSource, new Date().toISOString()),
@@ -69,7 +136,7 @@ async function indexNote(env: Env, path: string, sha: string, commit: string, co
     ...parsed.chunks.map(c => env.DB.prepare('DELETE FROM vector_gc WHERE id=?').bind(c.id)),
   ];
   await env.DB.batch(queries);
-  return parsed.chunks.length * ROWS_PER_CHUNK + parsed.links.length * 2 + 10;
+  return parsed.chunks.length * ROWS_PER_CHUNK + parsed.links.length * 2 + 12;
 }
 function formatBytes(bytes: number): string {
   if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
@@ -87,6 +154,8 @@ async function indexAttachment(env: Env, att: RemoteAttachment, commit: string) 
   const vectors = await embed(env, [`${title.slice(0, 80)}\n${att.type} attachment\n${summary}`]);
   await env.VECTORIZE.upsert([{ id: chunkId, values: vectors[0] }]);
   await env.DB.batch([
+    adjustChunks(env, att.path, 1),
+    adjustNotes(env, att.path, 1),
     env.DB.prepare('INSERT OR IGNORE INTO vector_gc(id) SELECT id FROM chunks WHERE path=?').bind(att.path),
     env.DB.prepare('DELETE FROM chunks WHERE path=?').bind(att.path),
     env.DB.prepare(`INSERT OR REPLACE INTO notes(path,sha,source_commit,title,content,properties,tags,aliases,date,date_source,indexed_at,active) VALUES(?,?,?,?,?,?,?,?,?,?,?,1)`).bind(
@@ -103,6 +172,60 @@ async function collectGarbage(env: Env, limit = 1000) {
   if (!ids.results.length) return;
   await env.VECTORIZE.deleteByIds(ids.results.map(x => x.id));
   await env.DB.batch(ids.results.map(x => env.DB.prepare('DELETE FROM vector_gc WHERE id=?').bind(x.id)));
+}
+// Whether migrations/0003 (notes.basename + note_aliases) is applied. Checked lazily
+// per isolate so a Worker deployed before the migration keeps resolving links.
+let linkIndexAvailable: boolean | undefined;
+const missingSchema = (e: unknown) => /no such (column|table)/i.test(e instanceof Error ? e.message : String(e));
+/**
+ * Candidate notes for resolveLink, found through indexed lookups only: exact path,
+ * the basename column (last segment without .md) and the note_aliases table.
+ * This is a superset of what resolveLink can return for each raw target.
+ */
+async function linkCandidates(env: Env, rawTargets: string[]): Promise<{ path: string; aliases: string }[]> {
+  if (!rawTargets.length) return [];
+  if (linkIndexAvailable !== false) {
+    try {
+      const exact = new Set<string>(), stems = new Set<string>(), aliasKeys = new Set<string>();
+      for (const rawTarget of rawTargets) {
+        const clean = rawTarget.replace(/^\.\//, '');
+        exact.add(clean);
+        exact.add(clean.endsWith('.md') ? clean : clean + '.md');
+        const target = rawTarget.replace(/\.md$/i, '');
+        stems.add((target.split('/').pop() || target));
+        aliasKeys.add(target);
+      }
+      const out: { path: string; aliases: string }[] = [];
+      const run = async (values: Set<string>, sql: (ph: string) => string) => {
+        const list = [...values];
+        for (let i = 0; i < list.length; i += 40) {
+          const part = list.slice(i, i + 40);
+          const rows = await env.DB.prepare(sql(part.map(() => '?').join(','))).bind(...part).all<{ path: string; aliases: string }>();
+          out.push(...rows.results);
+        }
+      };
+      await run(exact, ph => `SELECT path, aliases FROM notes WHERE active=1 AND path IN (${ph})`);
+      await run(stems, ph => `SELECT path, aliases FROM notes WHERE active=1 AND basename IN (${ph})`);
+      await run(aliasKeys, ph => `SELECT n.path, n.aliases FROM note_aliases a JOIN notes n ON n.path=a.path WHERE n.active=1 AND a.alias IN (${ph})`);
+      linkIndexAvailable = true;
+      return out;
+    } catch (e) {
+      if (!missingSchema(e)) throw e;
+      linkIndexAvailable = false;
+    }
+  }
+  // Pre-0003 schema: the original per-target scan.
+  const out: { path: string; aliases: string }[] = [];
+  for (const rawTarget of rawTargets) {
+    const clean = rawTarget.replace(/^\.\//, '');
+    const withMd = clean.endsWith('.md') ? clean : clean + '.md';
+    const base = (withMd.split('/').pop() || withMd);
+    const rows = await env.DB.prepare(
+      `SELECT path, aliases FROM notes WHERE active=1 AND (path = ? OR path = ? OR path LIKE ? OR aliases LIKE ?) LIMIT 25`
+    ).bind(clean, withMd, `%/${base}`, `%${rawTarget}%`).all<{ path: string; aliases: string }>();
+    out.push(...rows.results);
+  }
+  return out;
 }
 async function updateLinksForPaths(env: Env, changedPaths: string[]) {
   if (!changedPaths.length) return;
@@ -153,17 +276,7 @@ async function updateLinksForPaths(env: Env, changedPaths: string[]) {
     }
   };
 
-  for (const rawTarget of neededTargets) {
-    const clean = rawTarget.replace(/^\.\//, '');
-    const withMd = clean.endsWith('.md') ? clean : clean + '.md';
-    const base = (withMd.split('/').pop() || withMd);
-    const exactOrSuffix = await env.DB.prepare(
-      `SELECT path, aliases FROM notes WHERE active=1 AND (path = ? OR path = ? OR path LIKE ? OR aliases LIKE ?) LIMIT 25`
-    )
-      .bind(clean, withMd, `%/${base}`, `%${rawTarget}%`)
-      .all<{ path: string; aliases: string }>();
-    for (const row of exactOrSuffix.results) addCandidate(row);
-  }
+  for (const row of await linkCandidates(env, [...neededTargets])) addCandidate(row);
 
   const queries: D1PreparedStatement[] = [];
   for (const src of sources) {
@@ -184,16 +297,19 @@ async function syncMirrorFromOutbox(env: Env, vault: DurableVaultClient) {
     return { budget_paused: true, writes_today: used, processed: 0, failed_this_batch: 0, complete: false, continue: false };
   }
   const batch = await vault.outbox(8);
+  const deadLetters = batch.dead_letter_count ?? 0;
   if (!batch.items.length) {
-    // Nothing due now (idle, or every pending item is in retry backoff): write nothing
-    // and do not re-arm the 30 s alarm. The cron picks up retries when they are due.
-    const idleRow = await env.DB.prepare('SELECT COUNT(*) AS n FROM notes WHERE active=1').first<{n: number}>();
-    const idleIndexed = idleRow?.n ?? 0;
-    return { idle: true, source_commit: String(batch.head_seq), source_notes: idleIndexed + batch.total_pending, indexed_notes: idleIndexed, remaining: batch.total_pending, processed: 0, failed_this_batch: 0, complete: batch.total_pending === 0, continue: false };
+    // Nothing due now (idle, paused for quota, or every pending item is in retry backoff):
+    // write nothing and do not re-arm the 30 s alarm. The cron picks up retries when due.
+    const counts = await indexCounts(env);
+    const idleIndexed = counts.notes;
+    const paused = batch.paused_until ? { reason: batch.pause_reason || 'quota', until: new Date(batch.paused_until).toISOString() } : null;
+    return { idle: true, ...(paused ? { index_paused: paused } : {}), source_commit: String(batch.head_seq), source_notes: idleIndexed + batch.total_pending, indexed_notes: idleIndexed, remaining: batch.total_pending, dead_letter_count: deadLetters, processed: 0, failed_this_batch: 0, complete: batch.total_pending === 0, continue: false };
   }
   let estimatedRows = 0;
   const changedPaths = new Set<string>();
-  let processed = 0, failed = 0;
+  let processed = 0, failed = 0, newDeadLetters = 0;
+  let paused: { reason: 'quota' | 'transient'; until: string | null; message: string } | null = null;
   for (const item of batch.items) {
     if (Date.now() - started > 20000) break;
     try {
@@ -224,20 +340,40 @@ async function syncMirrorFromOutbox(env: Env, vault: DurableVaultClient) {
       await vault.ackOutbox(item.seq);
       processed++;
     } catch (err) {
-      failed++;
       const msg = err instanceof Error ? err.message : 'Index failed.';
+      const kind = classifyIndexError(err);
+      if (kind !== 'permanent') {
+        // Platform limits are not the note's fault: keep its attempt budget, record the
+        // reason, and stop this run. Quota waits for the 00:00 UTC reset; 429/5xx waits
+        // for the next mirror run (cron).
+        await vault.failOutbox(item.seq, msg, { transient: true }).catch(() => {});
+        if (kind === 'quota') {
+          const until = nextUtcMidnight();
+          await vault.pauseOutbox(until, 'quota').catch(() => {});
+          paused = { reason: 'quota', until: new Date(until).toISOString(), message: 'Indexing paused: a Cloudflare free-tier quota is used up. It resumes after the 00:00 UTC reset; no notes were marked as failed.' };
+        } else {
+          paused = { reason: 'transient', until: null, message: 'Indexing paused: Cloudflare is rate-limiting or temporarily unavailable. It resumes on the next run; no notes were marked as failed.' };
+        }
+        break;
+      }
+      failed++;
       await env.DB.prepare('INSERT OR REPLACE INTO index_errors(path,sha,error,attempted_at) VALUES(?,?,?,?)')
         .bind(item.path, item.sha, 'Could not index this revision. Check note size/YAML and Cloudflare AI/Vectorize bindings.', new Date().toISOString())
         .run();
-      await vault.failOutbox(item.seq, msg);
+      const outcome = await vault.failOutbox(item.seq, msg);
+      if (outcome.dead_lettered) newDeadLetters++;
     }
+  }
+  if (paused && processed === 0 && failed === 0) {
+    // Nothing was written this run. Record the pause if D1 still accepts writes.
+    try { await state(env, 'index_paused', { ...paused, at: new Date().toISOString() }); } catch {}
+    return { index_paused: paused, processed: 0, failed_this_batch: 0, remaining: batch.total_pending, dead_letter_count: deadLetters, complete: false, continue: false };
   }
   if (changedPaths.size > 0) await updateLinksForPaths(env, [...changedPaths]);
   let gcPending = false;
   try { await collectGarbage(env, 200); } catch { gcPending = true; }
   const remaining = Math.max(0, batch.total_pending - processed);
-  const indexedRow = await env.DB.prepare('SELECT COUNT(*) AS n FROM notes WHERE active=1').first<{n: number}>();
-  const indexedNotes = indexedRow?.n ?? 0;
+  const indexedNotes = (await indexCounts(env)).notes;
   const report = {
     source_commit: String(batch.head_seq),
     source_notes: indexedNotes + remaining,
@@ -245,17 +381,20 @@ async function syncMirrorFromOutbox(env: Env, vault: DurableVaultClient) {
     remaining,
     failed_this_batch: failed,
     processed,
+    dead_letter_count: deadLetters + newDeadLetters,
     last_attempt: new Date().toISOString(),
     gc_pending: gcPending,
     complete: remaining === 0,
   };
   await state(env, 'sync', report);
+  if (paused) await state(env, 'index_paused', { ...paused, at: new Date().toISOString() });
+  else await env.DB.prepare("DELETE FROM state WHERE key='index_paused'").run();
   if (!remaining) await state(env, 'last_complete', { commit: String(batch.head_seq), at: new Date().toISOString() });
   await env.DB.prepare("DELETE FROM state WHERE key='last_error'").run();
   await recordWrites(env, estimatedRows + changedPaths.size * 4 + 6);
   // Only re-arm the fast alarm while real progress is being made; items waiting in
   // backoff are retried by the cron instead of a 30 s loop that does nothing.
-  return { ...report, continue: processed > 0 && remaining > failed };
+  return { ...report, ...(paused ? { index_paused: paused } : {}), continue: !paused && processed > 0 && remaining > failed };
 }
 async function rebuildLinks(env: Env) {
   const notes = await env.DB.prepare('SELECT path,aliases FROM notes WHERE active=1').all<{path: string; aliases: string}>();
@@ -287,7 +426,7 @@ export async function syncMirror(env: Env) {
   for (const note of old.results) if (!current.has(note.path)) { await retire(env, note.path, true); retired++; }
   const pending = allItems.filter(n => oldMap.get(n.path)?.sha !== n.sha || !oldMap.get(n.path)?.active);
   // Hide superseded content as soon as its revision is known.
-  for (const note of pending) if (oldMap.get(note.path)?.active) await env.DB.prepare('UPDATE notes SET active=0 WHERE path=?').bind(note.path).run();
+  for (const note of pending) if (oldMap.get(note.path)?.active) await env.DB.batch([adjustNotes(env, note.path, 0), env.DB.prepare('UPDATE notes SET active=0 WHERE path=?').bind(note.path)]);
   const errors = await env.DB.prepare('SELECT path,attempted_at FROM index_errors').all<{path: string; attempted_at: string}>();
   const errorMap = new Map(errors.results.map(e => [e.path, e.attempted_at]));
   for (const error of errors.results) if (!current.has(error.path)) await env.DB.prepare('DELETE FROM index_errors WHERE path=?').bind(error.path).run();
@@ -319,11 +458,11 @@ export async function syncMirror(env: Env) {
   await env.DB.prepare("DELETE FROM state WHERE key='last_error'").run();
   return { ...report, continue: pending.length > processed + failed };
 }
-export async function mirrorStatus(env: Env) {
+export async function mirrorStatus(env: Env, opts: { live?: boolean } = {}) {
   const rows = await env.DB.prepare('SELECT key,value FROM state').all<{key: string; value: string}>();
   const errors = await env.DB.prepare('SELECT path,error,attempted_at FROM index_errors ORDER BY attempted_at DESC LIMIT 20').all();
-  const chunkRow = await env.DB.prepare('SELECT COUNT(*) AS n FROM chunks').first<{n: number}>();
-  const storedVectors = chunkRow?.n ?? 0;
+  // Running counts from `state` instead of COUNT(*) over chunks on every search/status call.
+  const storedVectors = (countsFromRows(rows.results) ?? await indexCounts(env)).chunks;
   const vector_capacity = {
     stored_vectors: storedVectors,
     stored_dimensions: storedVectors * VECTOR_DIMS,
@@ -333,7 +472,21 @@ export async function mirrorStatus(env: Env) {
       ? 'Vectorize storage is above 80% of the Workers Free allowance (5M dimensions, about 13,000 chunks). New notes may fail to index once it is full.'
       : undefined,
   };
-  return { ...Object.fromEntries(rows.results.filter(r => !r.key.startsWith('writes:')).map(r => [r.key, JSON.parse(r.value)])), writes_today: await writesToday(env), daily_write_budget: DAILY_WRITE_BUDGET, vector_capacity, errors: errors.results, vector_consistency: 'eventual', freshness_note: 'Search reflects the indexed snapshot. Use get_note for the current vault revision.' };
+  const stateMap = Object.fromEntries(rows.results
+    .filter(r => !r.key.startsWith('writes:') && !r.key.startsWith('count:'))
+    .map(r => [r.key, JSON.parse(r.value)])) as Record<string, any>;
+  let paused = stateMap.index_paused as { reason?: string; until?: string | null } | undefined;
+  if (paused?.until && Date.parse(paused.until) <= Date.now()) paused = undefined;
+  delete stateMap.index_paused;
+  let deadLetters: number = Number(stateMap.sync?.dead_letter_count ?? 0) || 0;
+  if (opts.live) {
+    // The status route asks the vault coordinator directly; search keeps to D1 state.
+    const vault = openVault(env);
+    if (vault instanceof DurableVaultClient) {
+      try { deadLetters = Number((await vault.stats()).dead_letter_count ?? deadLetters) || 0; } catch {}
+    }
+  }
+  return { ...stateMap, index_paused: paused ?? null, dead_letter_count: deadLetters, writes_today: await writesToday(env), daily_write_budget: DAILY_WRITE_BUDGET, vector_capacity, errors: errors.results, vector_consistency: 'eventual', freshness_note: 'Search reflects the indexed snapshot. Use get_note for the current vault revision.' };
 }
 export class MirrorCoordinator {
   private active: Promise<unknown> | null = null;
