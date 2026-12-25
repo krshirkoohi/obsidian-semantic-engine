@@ -54,6 +54,61 @@ function randomHex(bytes: number): string {
   return Array.from(arr, b => b.toString(16).padStart(2, '0')).join('');
 }
 
+/** Name of the MirrorCoordinator instance that arbitrates first-run sealing. */
+export const SETUP_SEAL_COORDINATOR = 'setup-seal';
+
+function claimConfigured(env: Env): boolean {
+  return !isPlaceholderSecret(env.SETUP_CLAIM_TOKEN);
+}
+
+async function claimHash(env: Env): Promise<string> {
+  return digest(`ose-setup-claim:${String(env.SETUP_CLAIM_TOKEN || '').trim()}`);
+}
+
+function sealCoordinator(env: Env): DurableObjectStub {
+  return env.MIRROR.get(env.MIRROR.idFromName(SETUP_SEAL_COORDINATOR));
+}
+
+/**
+ * Records the seal in a Durable Object, which runs one request at a time, so exactly
+ * one of several concurrent first-run seals wins. Returns false if this deployment
+ * (for the current claim code) is already sealed.
+ */
+async function claimSealAtomically(env: Env, sealed: SealedConfig): Promise<boolean> {
+  const res = await sealCoordinator(env).fetch('https://mirror.internal/setup-seal/claim', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ claim_hash: await claimHash(env), config: sealed }),
+  });
+  if (res.status === 409) return false;
+  if (!res.ok) throw new HttpError(503, 'Could not record the seal. Try again in a moment.');
+  return true;
+}
+
+async function recordedSeal(env: Env): Promise<SealedConfig | null> {
+  if (!claimConfigured(env)) return null;
+  try {
+    const res = await sealCoordinator(env).fetch(`https://mirror.internal/setup-seal/state?claim_hash=${await claimHash(env)}`);
+    if (!res.ok) return null;
+    const data = (await res.json()) as { config?: SealedConfig | null };
+    return data.config ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function updateRecordedSeal(env: Env, sealed: SealedConfig) {
+  try {
+    await sealCoordinator(env).fetch('https://mirror.internal/setup-seal/update', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ config: sealed }),
+    });
+  } catch {
+    // KV holds the live config; the coordinator copy is only a recovery record.
+  }
+}
+
 function isPlaceholderUrl(url: string | undefined): boolean {
   return !url || url.includes('configure-before-deploy.example');
 }
@@ -236,8 +291,11 @@ function renderLayout(title: string, body: string): Response {
   });
 }
 
-function renderFirstRunPage(origin: string, vaultName = 'My Vault', durableObjectEngine = false): Response {
+function renderFirstRunPage(origin: string, vaultName = 'My Vault', durableObjectEngine = false, claimConfigured = true): Response {
   const suggestedPassword = randomHex(20);
+  const claimNotice = claimConfigured
+    ? ''
+    : `<div class="warn"><strong>Setup is locked.</strong> This deployment has no setup claim code yet, so nobody can seal it. In the Cloudflare dashboard open this Worker → <em>Settings</em> → <em>Variables and Secrets</em>, add a secret named <code>SETUP_CLAIM_TOKEN</code> with a random value of at least 32 characters, then reload this page. Re-running <code>npm run cf:deploy</code> (or the Cloudflare build) also creates one and prints it in the deploy log.</div>`;
   const body = `
 <h1>Welcome to Obsidian Semantic Engine</h1>
 <p class="muted">Version ${escapeHtml(APP_VERSION)} · Private self-hosted setup on your own Cloudflare account.</p>
@@ -249,7 +307,12 @@ function renderFirstRunPage(origin: string, vaultName = 'My Vault', durableObjec
 <div class="card">
   <h2>Step 1 of 5: Seal your private vault</h2>
   <p>Choose a vault name and save your Owner Password. You will use this password once to connect ChatGPT and whenever you return to this setup page.</p>
+  ${claimNotice}
   <form method="post" action="/setup/seal">
+    <label>Setup claim code (the <code>SETUP_CLAIM_TOKEN</code> secret you set when deploying, or the code printed in the deploy log)
+      <input type="password" name="claim_token" required minlength="32" maxlength="256" autocomplete="off">
+    </label>
+    <p class="muted">The claim code proves you own this deployment, so nobody who finds the URL first can seal it.</p>
     <label>Vault name
       <input type="text" name="vault_name" value="${escapeHtml(vaultName || 'My Vault')}" required maxlength="80">
     </label>
@@ -512,13 +575,33 @@ export async function handleSetupRoute(
   // Unconfigured one-click deploy: only allow /setup and /setup/seal.
   if (!runtime.configured) {
     if (path === '/setup' && request.method === 'GET') {
-      return renderFirstRunPage(url.origin, runtime.env.VAULT_NAME || 'My Vault', runtime.env.STORAGE_BACKEND === 'r2' && runtime.env.VAULT_ENGINE === 'do' && Boolean(runtime.env.VAULT));
+      // A seal the coordinator recorded but KV never stored (the KV write failed
+      // after the claim): restore it so the owner can sign in.
+      const recorded = await recordedSeal(runtime.env);
+      if (recorded) {
+        await runtime.env.OAUTH_KV.put(SEALED_CONFIG_KEY, JSON.stringify(recorded));
+        return new Response(null, { status: 302, headers: { Location: '/setup' } });
+      }
+      return renderFirstRunPage(
+        url.origin,
+        runtime.env.VAULT_NAME || 'My Vault',
+        runtime.env.STORAGE_BACKEND === 'r2' && runtime.env.VAULT_ENGINE === 'do' && Boolean(runtime.env.VAULT),
+        claimConfigured(runtime.env)
+      );
     }
     if (path === '/setup/seal' && request.method === 'POST') {
       assertSameOriginPost(request, url.origin);
+      if (!claimConfigured(runtime.env)) {
+        throw new HttpError(503, 'Setup is locked: add a SETUP_CLAIM_TOKEN secret (at least 32 random characters) to this Worker, then seal with that code.');
+      }
+      await rateLimit(request, runtime.env);
       const existing = await runtime.env.OAUTH_KV.get(SEALED_CONFIG_KEY);
       if (existing) throw new HttpError(409, 'Vault is already sealed. Sign in with your Owner Password.');
       const form = await request.formData();
+      const claimToken = String(form.get('claim_token') || '').trim();
+      if (!(await secretMatches(claimToken, String(runtime.env.SETUP_CLAIM_TOKEN).trim()))) {
+        throw new HttpError(403, 'Incorrect setup claim code. Use the SETUP_CLAIM_TOKEN secret of this deployment.');
+      }
       const vaultName = String(form.get('vault_name') || 'My Vault').trim().slice(0, 80) || 'My Vault';
       const ownerPassword = String(form.get('owner_password') || '').trim();
       if (isPlaceholderSecret(ownerPassword)) {
@@ -533,6 +616,11 @@ export async function handleSetupRoute(
         updateChannel: DEFAULT_UPDATE_CHANNEL,
         sealedAt: new Date().toISOString(),
       };
+      // The Durable Object decides the single winner atomically; KV (eventually
+      // consistent, no compare-and-set) only stores the result.
+      if (!(await claimSealAtomically(runtime.env, sealed))) {
+        throw new HttpError(409, 'Vault is already sealed. Sign in with your Owner Password.');
+      }
       await runtime.env.OAUTH_KV.put(SEALED_CONFIG_KEY, JSON.stringify(sealed));
       const sessionToken = randomHex(32);
       await runtime.env.OAUTH_KV.put(SESSION_PREFIX + (await digest(sessionToken)), '1', { expirationTtl: 7200 });
@@ -602,6 +690,7 @@ export async function handleSetupRoute(
     const nextToken = randomHex(32);
     sealed.syncToken = nextToken;
     await runtime.env.OAUTH_KV.put(SEALED_CONFIG_KEY, JSON.stringify(sealed));
+    await updateRecordedSeal(runtime.env, sealed);
     const pairingUri = `obsidian://semantic-engine-setup?server=${encodeURIComponent(origin)}&token=${encodeURIComponent(nextToken)}`;
     return Response.json({
       rotated: true,

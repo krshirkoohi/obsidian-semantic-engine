@@ -9,6 +9,7 @@ import { deleteSchema, handleMcp, requestSync, writeSchema, operationIdSchema } 
 import { clearIndexPause, mirrorStatus } from './mirror';
 import { searchNotes, searchSchema } from './search';
 import { handleSetupRoute, handleSupportDiagnostics, resolveRuntimeEnv } from './setup';
+import { isPlaceholderSecret } from '../shared-updates';
 import type { Env } from './types';
 export { MirrorCoordinator } from './mirror';
 export { VaultCoordinator } from './vault-do';
@@ -64,8 +65,27 @@ async function routes(request: Request, env: Env, ctx: ExecutionContext): Promis
   if (path === '/api/backup/rebuild' && request.method === 'POST') {
     if (env.STORAGE_BACKEND !== 'r2' || !env.VAULT) throw new HttpError(400, 'Backup rebuild requires R2 and VaultCoordinator.');
     const body = z.object({ key: z.string().min(1).max(500) }).parse(await request.json());
-    const result = await new DurableVaultClient(env).rebuildFromBackupSnapshot(body.key);
-    requestSync(env, ctx);
+    // Paths the search mirror holds now, so the rebuild can queue index deletes for
+    // any that the snapshot no longer has. Best effort: without them the rebuild
+    // still removes every path the coordinator itself knew about.
+    let indexedPaths: string[] | undefined;
+    try {
+      indexedPaths = (await env.DB.prepare('SELECT path FROM notes').all<{ path: string }>()).results.map(r => r.path);
+    } catch {
+      indexedPaths = undefined;
+    }
+    const result = await new DurableVaultClient(env).rebuildFromBackupSnapshot(body.key, indexedPaths);
+    if (result.rebuilt) requestSync(env, ctx);
+    return Response.json(result);
+  }
+  if (path === '/api/backup/rebuild/status' && request.method === 'GET') {
+    if (env.STORAGE_BACKEND !== 'r2' || !env.VAULT) throw new HttpError(400, 'Backup rebuild requires R2 and VaultCoordinator.');
+    return Response.json(await new DurableVaultClient(env).rebuildStatus());
+  }
+  if (path === '/api/backup/rebuild/continue' && request.method === 'POST') {
+    if (env.STORAGE_BACKEND !== 'r2' || !env.VAULT) throw new HttpError(400, 'Backup rebuild requires R2 and VaultCoordinator.');
+    const result = await new DurableVaultClient(env).continueRebuild();
+    if (result.rebuilt) requestSync(env, ctx);
     return Response.json(result);
   }
   if (path === '/api/notes' && request.method === 'GET') return Response.json(await openVault(env).list());
@@ -156,7 +176,9 @@ export default {
 
       if (url.pathname === '/health' && request.method === 'GET') {
         if (!runtime.configured) {
-          return Response.json({ service: 'obsidian-semantic-engine', version: APP_VERSION, configured: false, setup_url: url.origin + '/setup' });
+          // setup_claim_ready says whether /setup can be sealed (a real SETUP_CLAIM_TOKEN
+          // secret exists); the deploy script uses it to replace a missing or placeholder one.
+          return Response.json({ service: 'obsidian-semantic-engine', version: APP_VERSION, configured: false, setup_url: url.origin + '/setup', setup_claim_ready: !isPlaceholderSecret(env.SETUP_CLAIM_TOKEN) });
         }
         const origin = endpoint(env.PUBLIC_URL);
         if (url.origin !== origin) throw new HttpError(421, 'Use the configured server origin.');

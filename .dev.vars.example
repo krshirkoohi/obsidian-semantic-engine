@@ -1,3 +1,4 @@
 GITHUB_TOKEN=replace-with-fine-grained-private-vault-token
 SYNC_TOKEN=replace-with-a-random-secret-at-least-32-characters
 OWNER_PASSWORD=replace-with-a-different-random-secret-at-least-32-characters
+SETUP_CLAIM_TOKEN=replace-with-a-random-setup-claim-code-at-least-32-characters
