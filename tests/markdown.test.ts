@@ -26,6 +26,17 @@ describe('Markdown and path boundaries',()=>{
     for(const path of ['../x.md','/x.md','a/../b.md','.obsidian/data.md','a\\b.md','a//b.md','Semantic Engine Conflicts/x.md','a/ b.md','NUL\0.md','notes.txt'])expect(()=>notePath(path)).toThrow();
     expect(included('Private/a.md',['Private'])).toBe(false);expect(included('Privately/a.md',['Private'])).toBe(true);expect(()=>validateMarkdown('x'.repeat(262145))).toThrow();
   });
+  it('coalesces tiny deep subheadings (###-######) while preserving #/## splits and 1200-char bounds',async()=>{
+    const small = '# Daily\n### Morning\nCoffee.\n#### Afternoon\nWalk.\n##### Evening\nRead.';
+    const pSmall = await parseNote('Daily.md','c'.repeat(40),small);
+    expect(pSmall.chunks).toHaveLength(1);
+    expect(pSmall.chunks[0].content).toContain('### Morning');
+    expect(pSmall.chunks[0].content).toContain('##### Evening');
+    const large = `# Daily\n### Morning\n${'word '.repeat(100)}\n### Evening\nDinner.`;
+    const pLarge = await parseNote('Daily2.md','d'.repeat(40),large);
+    expect(pLarge.chunks).toHaveLength(2);
+    expect(pLarge.chunks[1].heading).toBe('Evening');
+  });
   it('resolves relative links and unique aliases without guessing ambiguous titles',()=>{
     const paths=new Set(['Folder/A.md','B.md','X/Thing.md','Y/Thing.md']);
     expect(resolveLink('Folder/A.md','../B',paths,new Map())).toBe('B.md');
