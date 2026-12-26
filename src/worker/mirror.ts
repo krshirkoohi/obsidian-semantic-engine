@@ -4,6 +4,7 @@ import { DurableVaultClient } from './vault-client';
 import { parseNote, resolveLink } from './markdown';
 import type { Env } from './types';
 import { digest, MAX_NOTE_BYTES, type RemoteAttachment } from '../shared';
+import { classifyQuotaError, nextUtcResetMs } from '../shared-updates';
 const MODEL = '@cf/baai/bge-small-en-v1.5';
 export async function embed(env: Env, texts: string[]): Promise<number[][]> {
   const result = await env.AI.run(MODEL, { text: texts }) as { data: number[][] };
@@ -157,6 +158,8 @@ async function syncMirrorFromOutbox(env: Env, vault: DurableVaultClient) {
   const batch = await vault.outbox(8);
   const changedPaths = new Set<string>();
   let processed = 0, failed = 0;
+  let quotaDeferred = false;
+  let deferredUntilMs: number | null = batch.next_retry_at ?? null;
   for (const item of batch.items) {
     if (Date.now() - started > 20000) break;
     try {
@@ -181,6 +184,22 @@ async function syncMirrorFromOutbox(env: Env, vault: DurableVaultClient) {
     } catch (err) {
       failed++;
       const msg = err instanceof Error ? err.message : 'Index failed.';
+      const quotaKind = classifyQuotaError(err);
+      if (quotaKind) {
+        const deferUntil = quotaKind === 'daily_quota' ? nextUtcResetMs() : Date.now() + 15 * 60_000;
+        const userMessage = quotaKind === 'daily_quota'
+          ? 'Cloudflare Free-tier daily quota reached. Indexing is paused and will resume automatically after 00:00 UTC.'
+          : 'Cloudflare rate limit reached. Indexing is paused and will retry automatically in 15 minutes.';
+        await env.DB.prepare('INSERT OR REPLACE INTO index_errors(path,sha,error,attempted_at) VALUES(?,?,?,?)')
+          .bind(item.path, item.sha, userMessage, new Date().toISOString())
+          .run()
+          .catch(() => {});
+        await vault.failOutbox(item.seq, msg, { preserve_attempts: true, defer_until_ms: deferUntil });
+        quotaDeferred = true;
+        deferredUntilMs = deferredUntilMs ? Math.min(deferredUntilMs, deferUntil) : deferUntil;
+        // Stop immediately on quota/rate-limit exhaustion instead of burning retries on remaining batch items.
+        break;
+      }
       await env.DB.prepare('INSERT OR REPLACE INTO index_errors(path,sha,error,attempted_at) VALUES(?,?,?,?)')
         .bind(item.path, item.sha, 'Could not index this revision. Check note size/YAML and Cloudflare AI/Vectorize bindings.', new Date().toISOString())
         .run();
@@ -191,6 +210,8 @@ async function syncMirrorFromOutbox(env: Env, vault: DurableVaultClient) {
   let gcPending = false;
   try { await collectGarbage(env, 200); } catch { gcPending = true; }
   const remaining = Math.max(0, batch.total_pending - processed);
+  const readyRemaining = Math.max(0, (batch.ready_pending ?? batch.total_pending) - processed - failed);
+  const deferredCount = (batch.deferred_count ?? 0) + (quotaDeferred ? 1 : 0);
   const indexedRow = await env.DB.prepare('SELECT COUNT(*) AS n FROM notes WHERE active=1').first<{n: number}>();
   const indexedNotes = indexedRow?.n ?? 0;
   const report = {
@@ -198,16 +219,24 @@ async function syncMirrorFromOutbox(env: Env, vault: DurableVaultClient) {
     source_notes: indexedNotes + remaining,
     indexed_notes: indexedNotes,
     remaining,
+    deferred_count: deferredCount,
+    dead_letter_count: batch.dead_letter_count ?? 0,
+    quota_deferred: quotaDeferred || deferredCount > 0,
+    next_retry_at: deferredUntilMs ? new Date(deferredUntilMs).toISOString() : null,
     failed_this_batch: failed,
     processed,
     last_attempt: new Date().toISOString(),
     gc_pending: gcPending,
     complete: remaining === 0,
   };
-  await state(env, 'sync', report);
-  if (!remaining) await state(env, 'last_complete', { commit: String(batch.head_seq), at: new Date().toISOString() });
-  await env.DB.prepare("DELETE FROM state WHERE key='last_error'").run();
-  return { ...report, continue: remaining > failed };
+  try {
+    await state(env, 'sync', report);
+    if (!remaining) await state(env, 'last_complete', { commit: String(batch.head_seq), at: new Date().toISOString() });
+    await env.DB.prepare("DELETE FROM state WHERE key='last_error'").run();
+  } catch (err) {
+    if (!quotaDeferred && !classifyQuotaError(err)) throw err;
+  }
+  return { ...report, continue: !quotaDeferred && readyRemaining > 0 };
 }
 async function rebuildLinks(env: Env) {
   const notes = await env.DB.prepare('SELECT path,aliases FROM notes WHERE active=1').all<{path: string; aliases: string}>();

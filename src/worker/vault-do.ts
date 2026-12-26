@@ -27,6 +27,7 @@ const VALID_SHA = (sha: string) => /^[a-f0-9]{64}$/.test(sha);
 const LEGACY_MANIFEST_KEY = 'vault/manifest.json';
 const MAX_INDEX_ATTEMPTS = 5;
 const DAILY_BACKUP_MS = 24 * 60 * 60 * 1000;
+const MAX_RETAINED_BACKUPS = 14;
 
 export function validateScope(scope: VaultScope): VaultScope {
   if (!SCOPE_RE.test(scope.tenantId) || !SCOPE_RE.test(scope.vaultId)) {
@@ -1023,10 +1024,15 @@ export class VaultCoordinator {
         return { compacted: 0, min_retained_seq: Number(this.getMeta('min_retained_seq') || '0') };
       }
       sql.exec('DELETE FROM journal WHERE seq <= ?', victims.max_seq);
+      sql.exec('DELETE FROM receipts WHERE op_id IN (SELECT op_id FROM operations WHERE seq <= ? AND at < ?)', victims.max_seq, cutoffIso);
+      const prunedOps = sql
+        .exec<{ count: number }>('SELECT COUNT(*) AS count FROM operations WHERE seq <= ? AND at < ?', victims.max_seq, cutoffIso)
+        .toArray()[0]?.count ?? 0;
+      sql.exec('DELETE FROM operations WHERE seq <= ? AND at < ?', victims.max_seq, cutoffIso);
       const prevMin = Number(this.getMeta('min_retained_seq') || '0');
       const nextMin = Math.max(prevMin, victims.max_seq);
       this.setMeta('min_retained_seq', String(nextMin));
-      return { compacted: victims.count, min_retained_seq: nextMin };
+      return { compacted: victims.count, pruned_operations: prunedOps, min_retained_seq: nextMin };
     });
   }
 
@@ -1282,7 +1288,29 @@ export class VaultCoordinator {
     return { path, sha, size: bytes.byteLength, type: meta.type, mime: contentType, seq, operation_id: opId };
   }
 
-  private async runMaintenance(scope: VaultScope, force = false, nowMs = Date.now()) {
+  private async pruneOldBackups(scope: VaultScope, keep = MAX_RETAINED_BACKUPS): Promise<number> {
+    const safeKeep = Math.max(1, Math.min(365, Math.floor(keep || MAX_RETAINED_BACKUPS)));
+    const prefix = `${r2Prefix(scope)}/backups/snapshot-`;
+    const objects: { key: string; uploadedMs: number }[] = [];
+    let cursor: string | undefined;
+    for (let page = 0; page < 5; page++) {
+      const listed = await this.bucket().list({ prefix, limit: 200, ...(cursor ? { cursor } : {}) });
+      for (const obj of listed.objects) {
+        objects.push({ key: obj.key, uploadedMs: obj.uploaded ? obj.uploaded.getTime() : 0 });
+      }
+      if (!listed.truncated || !listed.cursor) break;
+      cursor = listed.cursor;
+    }
+    if (objects.length <= safeKeep) return 0;
+    objects.sort((a, b) => (b.uploadedMs - a.uploadedMs) || b.key.localeCompare(a.key));
+    const victims = objects.slice(safeKeep).map(o => o.key);
+    for (let i = 0; i < victims.length; i += 100) {
+      await this.bucket().delete(victims.slice(i, i + 100));
+    }
+    return victims.length;
+  }
+
+  private async runMaintenance(scope: VaultScope, force = false, nowMs = Date.now(), retainBackups = MAX_RETAINED_BACKUPS) {
     const headSeq = this.headSeq();
     const lastBackupSeq = Number(this.getMeta('last_backup_seq') || '0');
     const lastBackupAt = this.getMeta('last_backup_at');
@@ -1294,8 +1322,9 @@ export class VaultCoordinator {
       this.setMeta('last_backup_at', new Date(nowMs).toISOString());
       backup = { key: snap.key, checksum: snap.checksum, head_seq: snap.head_seq };
     }
-    const compacted = due ? this.compactJournal(30, 50000, nowMs) : { compacted: 0, min_retained_seq: Number(this.getMeta('min_retained_seq') || '0') };
-    return { ran_backup: backup !== null, backup, compacted };
+    const prunedBackups = due ? await this.pruneOldBackups(scope, retainBackups) : 0;
+    const compacted = due ? this.compactJournal(30, 50000, nowMs) : { compacted: 0, pruned_operations: 0, min_retained_seq: Number(this.getMeta('min_retained_seq') || '0') };
+    return { ran_backup: backup !== null, backup, pruned_backups: prunedBackups, compacted };
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -1399,8 +1428,18 @@ export class VaultCoordinator {
           .exec('SELECT * FROM index_outbox WHERE attempts < ? AND next_retry_at <= ? ORDER BY seq ASC LIMIT ?', MAX_INDEX_ATTEMPTS, now, limit)
           .toArray();
         const total = this.sql().exec<{ n: number }>('SELECT COUNT(*) AS n FROM index_outbox WHERE attempts < ?', MAX_INDEX_ATTEMPTS).toArray()[0]?.n ?? 0;
+        const readyPending = this.sql().exec<{ n: number }>('SELECT COUNT(*) AS n FROM index_outbox WHERE attempts < ? AND next_retry_at <= ?', MAX_INDEX_ATTEMPTS, now).toArray()[0]?.n ?? 0;
+        const deferredRow = this.sql().exec<{ n: number; next_at: number | null }>('SELECT COUNT(*) AS n, MIN(next_retry_at) AS next_at FROM index_outbox WHERE attempts < ? AND next_retry_at > ?', MAX_INDEX_ATTEMPTS, now).toArray()[0];
         const deadLetters = this.sql().exec<{ n: number }>('SELECT COUNT(*) AS n FROM index_outbox WHERE attempts >= ?', MAX_INDEX_ATTEMPTS).toArray()[0]?.n ?? 0;
-        return Response.json({ items: rows, total_pending: total, dead_letter_count: deadLetters, head_seq: this.headSeq() });
+        return Response.json({
+          items: rows,
+          total_pending: total,
+          ready_pending: readyPending,
+          deferred_count: deferredRow?.n ?? 0,
+          next_retry_at: deferredRow?.next_at ?? null,
+          dead_letter_count: deadLetters,
+          head_seq: this.headSeq(),
+        });
       }
       if (url.pathname === '/outbox/ack' && request.method === 'POST') {
         const body = (await request.json()) as { seq: number };
@@ -1408,12 +1447,16 @@ export class VaultCoordinator {
         return Response.json({ acked: true });
       }
       if (url.pathname === '/outbox/fail' && request.method === 'POST') {
-        const body = (await request.json()) as { seq: number; error: string };
+        const body = (await request.json()) as { seq: number; error: string; preserve_attempts?: boolean; defer_until_ms?: number };
         const row = this.sql().exec<{ attempts: number }>('SELECT attempts FROM index_outbox WHERE seq = ?', body.seq).toArray()[0];
-        const attempts = (row?.attempts ?? 0) + 1;
-        const deadLettered = attempts >= MAX_INDEX_ATTEMPTS;
+        const prevAttempts = row?.attempts ?? 0;
+        const preserveAttempts = Boolean(body.preserve_attempts);
+        const attempts = preserveAttempts ? prevAttempts : prevAttempts + 1;
+        const deadLettered = !preserveAttempts && attempts >= MAX_INDEX_ATTEMPTS;
         const backoffMs = Math.min(300_000, Math.pow(2, Math.min(attempts, 6)) * 5_000);
-        const nextRetryAt = Date.now() + backoffMs;
+        const nextRetryAt = preserveAttempts
+          ? Math.max(Date.now() + 60_000, typeof body.defer_until_ms === 'number' && Number.isFinite(body.defer_until_ms) ? body.defer_until_ms : Date.now() + 900_000)
+          : Date.now() + backoffMs;
         this.sql().exec(
           'UPDATE index_outbox SET attempts = ?, next_retry_at = ?, last_error = ? WHERE seq = ?',
           attempts,
@@ -1421,16 +1464,19 @@ export class VaultCoordinator {
           String(body.error || 'Index failed').slice(0, 200),
           body.seq
         );
-        return Response.json({ attempts, dead_lettered: deadLettered, next_retry_at: nextRetryAt });
+        return Response.json({ attempts, dead_lettered: deadLettered, deferred: preserveAttempts, next_retry_at: nextRetryAt });
       }
       if (url.pathname === '/maintenance' && request.method === 'POST') {
-        const body = (await request.json().catch(() => ({}))) as { force?: boolean; now_ms?: number };
-        return Response.json(await this.runMaintenance(scope, Boolean(body.force), body.now_ms));
+        const body = (await request.json().catch(() => ({}))) as { force?: boolean; now_ms?: number; retain_backups?: number };
+        return Response.json(await this.runMaintenance(scope, Boolean(body.force), body.now_ms, body.retain_backups));
       }
       if (url.pathname === '/stats' && request.method === 'GET') {
+        const now = Date.now();
         const activeNotes = this.sql().exec<{ n: number }>(`SELECT COUNT(*) AS n FROM heads WHERE kind = 'note' AND deleted = 0`).toArray()[0]?.n ?? 0;
         const journalCount = this.sql().exec<{ n: number }>('SELECT COUNT(*) AS n FROM journal').toArray()[0]?.n ?? 0;
+        const operationsCount = this.sql().exec<{ n: number }>('SELECT COUNT(*) AS n FROM operations').toArray()[0]?.n ?? 0;
         const outboxCount = this.sql().exec<{ n: number }>('SELECT COUNT(*) AS n FROM index_outbox WHERE attempts < ?', MAX_INDEX_ATTEMPTS).toArray()[0]?.n ?? 0;
+        const deferredRow = this.sql().exec<{ n: number; next_at: number | null }>('SELECT COUNT(*) AS n, MIN(next_retry_at) AS next_at FROM index_outbox WHERE attempts < ? AND next_retry_at > ?', MAX_INDEX_ATTEMPTS, now).toArray()[0];
         const deadLetters = this.sql().exec<{ n: number }>('SELECT COUNT(*) AS n FROM index_outbox WHERE attempts >= ?', MAX_INDEX_ATTEMPTS).toArray()[0]?.n ?? 0;
         return Response.json({
           scope,
@@ -1438,8 +1484,12 @@ export class VaultCoordinator {
           min_retained_seq: Number(this.getMeta('min_retained_seq') || '0'),
           active_notes: activeNotes,
           journal_entries: journalCount,
+          operations_count: operationsCount,
           outbox_pending: outboxCount,
+          outbox_deferred: deferredRow?.n ?? 0,
+          next_retry_at: deferredRow?.next_at ?? null,
           dead_letter_count: deadLetters,
+          backup_retention_count: MAX_RETAINED_BACKUPS,
           last_backup_at: this.getMeta('last_backup_at'),
           last_backup_seq: Number(this.getMeta('last_backup_seq') || '0'),
         });

@@ -31,6 +31,30 @@ export function isPlaceholderSecret(value: string | undefined | null): boolean {
   return PLACEHOLDER_PATTERNS.some(re => re.test(trimmed));
 }
 
+export const VECTORIZE_FREE_STORED_DIMS = 5_000_000;
+export const VECTORIZE_EMBEDDING_DIMS = 384;
+export const VECTORIZE_FREE_MAX_CHUNKS = Math.floor(VECTORIZE_FREE_STORED_DIMS / VECTORIZE_EMBEDDING_DIMS);
+
+export type QuotaErrorKind = 'daily_quota' | 'rate_limit';
+
+export function classifyQuotaError(err: unknown): QuotaErrorKind | null {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  if (!msg) return null;
+  if (/\b7500\b|daily.*(write|neuron|request|quota|limit)|exceeded.*(daily|write|neuron|storage|dimension).*quota|free.*tier.*limit|neuron.*limit|quota.*exceeded|dimension.*limit|storage.*limit|D1_ERROR.*limit/i.test(msg)) {
+    return 'daily_quota';
+  }
+  if (/\b429\b|too many requests|rate[- ]?limit|throttl|\b3040\b|\b1027\b|cpu time limit|too many subrequests/i.test(msg)) {
+    return 'rate_limit';
+  }
+  return null;
+}
+
+export function nextUtcResetMs(nowMs = Date.now(), bufferMs = 120_000): number {
+  const d = new Date(nowMs);
+  const nextMidnightUtc = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, 0, 0, 0, 0);
+  return nextMidnightUtc + bufferMs;
+}
+
 export function formatD1QuotaError(err: unknown): string | null {
   const msg = err instanceof Error ? err.message : String(err || '');
   if (/\b7500\b|daily.*write.*limit|exceeded.*write.*quota|D1_ERROR.*limit/i.test(msg)) {
@@ -114,26 +138,32 @@ export interface CostGuardrail {
 export const FREE_TIER_GUARDRAILS: CostGuardrail[] = [
   {
     id: 'workers',
-    label: 'Cloudflare Workers requests',
-    freeLimit: '100,000 requests/day (Free plan)',
-    billableWarning: 'Enabling Workers Paid ($5/month) or running multiple cron Workers increases usage.',
+    label: 'Cloudflare Workers & SQLite Durable Objects',
+    freeLimit: '100,000 Worker req/day (10 ms CPU/req); 100,000 DO req/day, 13,000 GB-s/day, 5 GB SQLite storage (Free plan)',
+    billableWarning: 'Free plan enforces hard daily limits until 00:00 UTC. Enabling Workers Paid ($5/month) bills overages beyond included allowances.',
+  },
+  {
+    id: 'vectorize',
+    label: 'Cloudflare Vectorize semantic index',
+    freeLimit: `5,000,000 stored dimensions (~${VECTORIZE_FREE_MAX_CHUNKS.toLocaleString('en-US')} chunks at 384d); 30,000,000 queried dimensions/month`,
+    billableWarning: 'A ~3,000-note vault averaging 4–5 chunks per note approaches the 13,020-chunk Free-tier ceiling. Monitor active chunk count in Diagnostics.',
   },
   {
     id: 'r2',
-    label: 'Cloudflare R2 note storage',
-    freeLimit: '10 GB/month storage, 1M writes/month, 10M reads/month',
-    billableWarning: 'A personal Markdown vault is typically far below 10 GB. Attachments, revision history and backups also use storage; exceeding 10 GB incurs R2 charges.',
+    label: 'Cloudflare R2 note & backup storage',
+    freeLimit: '10 GB/month storage, 1M Class A writes/month, 10M Class B reads/month (zero egress fees)',
+    billableWarning: 'R2 requires a payment method on file and bills overages above 10 GB automatically. Set Cloudflare Spending Limits / Budget Alerts; daily DO snapshots are pruned automatically to the latest 14.',
   },
   {
     id: 'ai',
     label: 'Workers AI embeddings',
-    freeLimit: '10,000 Neurons/day (Free plan)',
-    billableWarning: 'Re-indexing thousands of notes in one day can hit the daily free Neurons cap; normal daily edits use a small fraction.',
+    freeLimit: '10,000 Neurons/day (Free plan, resets 00:00 UTC)',
+    billableWarning: 'Bulk-importing thousands of notes in one day can hit the daily cap. Indexing pauses automatically without losing notes and resumes after 00:00 UTC.',
   },
   {
     id: 'd1',
     label: 'D1 search index & KV OAuth store',
-    freeLimit: '5M D1 reads/day, 100k D1 writes/day; 1,000 KV writes/day',
+    freeLimit: '5M D1 reads/day, 100k D1 writes/day; 100k KV reads/day, 1,000 KV writes/day',
     billableWarning: 'Default 15-minute background catch-up schedule stays well inside daily free limits.',
   },
 ];

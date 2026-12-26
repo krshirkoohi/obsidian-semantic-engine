@@ -6,7 +6,12 @@ function vector(text) {
   const norm=Math.sqrt(v.reduce((s,x)=>s+x*x,0))||1;return v.map(x=>x/norm);
 }
 export class FakeAI extends WorkerEntrypoint {
-  async run(_model,input){if(fail)throw new Error('simulated provider outage');return {data:input.text.map(vector)};}
+  async run(_model,input){
+    if(fail==='quota')throw new Error('Workers AI daily Neurons quota exceeded (free tier limit)');
+    if(fail==='ratelimit')throw new Error('HTTP 429 Too Many Requests: rate limit exceeded');
+    if(fail)throw new Error('simulated provider outage');
+    return {data:input.text.map(vector)};
+  }
   async setFailure(value){fail=value;}
 }
 export class FakeVectors extends WorkerEntrypoint {

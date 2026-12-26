@@ -1,12 +1,16 @@
 import { AuthorizationError, CimdFetchError, type ConsentDescription } from '@cloudflare/workers-oauth-provider';
 import { digest, HttpError } from '../shared';
 import type { Env } from './types';
-export async function secretMatches(value: string, expected: string): Promise<boolean> {
-  if (!expected || expected.length < 32 || value.length > 512) return false;
-  const [a,b] = await Promise.all([digest(value), digest(expected)]);
+export function constantTimeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
   let diff = 0;
   for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
   return diff === 0;
+}
+export async function secretMatches(value: string, expected: string): Promise<boolean> {
+  if (!expected || expected.length < 32 || value.length > 512) return false;
+  const [a,b] = await Promise.all([digest(value), digest(expected)]);
+  return constantTimeEqual(a, b);
 }
 export const escapeHtml = (text: string) => text.replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 function page(details: ConsentDescription, handle: string, writes: boolean, r2: boolean): string {
@@ -71,9 +75,113 @@ export async function authorise(request: Request, env: Env): Promise<Response> {
     throw e;
   }
 }
-export async function rateLimit(request: Request, env: Env) {
-  const bucket = Math.floor(Date.now() / 60000);
-  const key = await digest(`${env.OWNER_PASSWORD}:${request.headers.get('CF-Connecting-IP') || 'unknown'}:${new URL(request.url).pathname}:${bucket}`);
-  const row = await env.DB.prepare('INSERT INTO rate_limits(key,count,expires) VALUES (?,1,?) ON CONFLICT(key) DO UPDATE SET count=count+1 RETURNING count').bind(key, (bucket + 2)*60000).first<{count: number}>();
-  if ((row?.count || 0) > 20) throw new HttpError(429, 'Too many connection attempts. Retry in one minute.');
+const localRateCache = new Map<string, { bucket: number; count: number; blocked: boolean }>();
+
+function rateBucket(nowMs = Date.now()) {
+  return Math.floor(nowMs / 60000);
+}
+
+async function rateKey(request: Request, env: Env, scope: string, bucket: number) {
+  return digest(`${env.OWNER_PASSWORD || 'unconfigured'}:${request.headers.get('CF-Connecting-IP') || 'unknown'}:${scope}:${bucket}`);
+}
+
+export async function assertNotRateLimited(request: Request, env: Env, scope?: string) {
+  const bucket = rateBucket();
+  const key = await rateKey(request, env, scope || new URL(request.url).pathname, bucket);
+  const cached = localRateCache.get(key);
+  if (cached && cached.bucket === bucket && cached.blocked) {
+    throw new HttpError(429, 'Too many connection attempts. Retry in one minute.');
+  }
+}
+
+export async function rateLimit(request: Request, env: Env, options?: { scope?: string; limit?: number }) {
+  const maxAttempts = options?.limit ?? 20;
+  const bucket = rateBucket();
+  const key = await rateKey(request, env, options?.scope || new URL(request.url).pathname, bucket);
+  const cached = localRateCache.get(key);
+  if (cached && cached.bucket === bucket && cached.blocked) {
+    // Reject repeat flood traffic in memory so blocked callers cannot exhaust D1 daily writes.
+    throw new HttpError(429, 'Too many connection attempts. Retry in one minute.');
+  }
+  if (localRateCache.size > 1024) {
+    for (const [k, v] of localRateCache) {
+      if (v.bucket !== bucket) localRateCache.delete(k);
+    }
+    if (localRateCache.size > 1024) localRateCache.clear();
+  }
+  const localCount = (cached && cached.bucket === bucket ? cached.count : 0) + 1;
+  let count = localCount;
+  try {
+    const row = await env.DB.prepare('INSERT INTO rate_limits(key,count,expires) VALUES (?,1,?) ON CONFLICT(key) DO UPDATE SET count=count+1 RETURNING count').bind(key, (bucket + 2) * 60000).first<{ count: number }>();
+    count = Math.max(localCount, row?.count || 0);
+  } catch {
+    // If D1 is temporarily unavailable or quota-limited, fall back to the isolate counter rather than failing open.
+  }
+  const blocked = count > maxAttempts;
+  localRateCache.set(key, { bucket, count, blocked });
+  if (blocked) throw new HttpError(429, 'Too many connection attempts. Retry in one minute.');
+}
+
+export interface OAuthGrantSummary {
+  id: string;
+  client_id: string;
+  scope: string[];
+  created_at: string | null;
+  expires_at: string | null;
+}
+
+const VALID_GRANT_ID = /^[a-zA-Z0-9_-]{8,128}$/;
+
+async function listKvKeysByPrefix(kv: KVNamespace, prefix: string): Promise<string[]> {
+  const keys: string[] = [];
+  let cursor: string | undefined;
+  for (let page = 0; page < 20; page++) {
+    const result = await kv.list({ prefix, ...(cursor ? { cursor } : {}) });
+    for (const entry of result.keys) keys.push(entry.name);
+    if (result.list_complete || !result.cursor) break;
+    cursor = result.cursor;
+  }
+  return keys;
+}
+
+export async function listOAuthGrants(env: Env, userId = 'vault-owner'): Promise<OAuthGrantSummary[]> {
+  const prefix = `grant:${userId}:`;
+  const names = (await listKvKeysByPrefix(env.OAUTH_KV, prefix)).filter(n => !n.slice(prefix.length).includes(':'));
+  const grants = await Promise.all(names.map(async name => {
+    const data = await env.OAUTH_KV.get(name, { type: 'json' }) as {
+      id?: string;
+      clientId?: string;
+      scope?: string[];
+      createdAt?: number;
+      expiresAt?: number;
+    } | null;
+    if (!data?.id) return null;
+    return {
+      id: data.id,
+      client_id: data.clientId || 'unknown',
+      scope: Array.isArray(data.scope) ? data.scope : [],
+      created_at: typeof data.createdAt === 'number' ? new Date(data.createdAt * 1000).toISOString() : null,
+      expires_at: typeof data.expiresAt === 'number' ? new Date(data.expiresAt * 1000).toISOString() : null,
+    } satisfies OAuthGrantSummary;
+  }));
+  return grants.filter((g): g is OAuthGrantSummary => g !== null);
+}
+
+export async function revokeOAuthGrant(env: Env, grantId: string, userId = 'vault-owner'): Promise<{ revoked_grants: number; revoked_tokens: number }> {
+  if (!VALID_GRANT_ID.test(grantId)) throw new HttpError(400, 'Invalid OAuth grant ID.');
+  const grantKey = `grant:${userId}:${grantId}`;
+  const tokenKeys = await listKvKeysByPrefix(env.OAUTH_KV, `token:${userId}:${grantId}:`);
+  await Promise.all(tokenKeys.map(k => env.OAUTH_KV.delete(k)));
+  const existed = (await env.OAUTH_KV.get(grantKey)) !== null;
+  await env.OAUTH_KV.delete(grantKey);
+  return { revoked_grants: existed ? 1 : 0, revoked_tokens: tokenKeys.length };
+}
+
+export async function revokeAllOAuthGrants(env: Env): Promise<{ revoked_grants: number; revoked_tokens: number }> {
+  // Strictly delete OAuth token and grant prefixes; preserve setup:sealed-config, setup:session:* and setup:support-mode.
+  const tokenKeys = await listKvKeysByPrefix(env.OAUTH_KV, 'token:');
+  await Promise.all(tokenKeys.map(k => env.OAUTH_KV.delete(k)));
+  const grantKeys = await listKvKeysByPrefix(env.OAUTH_KV, 'grant:');
+  await Promise.all(grantKeys.map(k => env.OAUTH_KV.delete(k)));
+  return { revoked_grants: grantKeys.length, revoked_tokens: tokenKeys.length };
 }

@@ -1,7 +1,7 @@
 import { OAuthProvider } from '@cloudflare/workers-oauth-provider';
 import { z } from 'zod';
 import { APP_VERSION, attachmentPath, endpoint, HttpError, MAX_ATTACHMENT_BYTES, MAX_NOTE_BYTES } from '../shared';
-import { authorise, rateLimit, secretMatches } from './auth';
+import { assertNotRateLimited, authorise, rateLimit, secretMatches } from './auth';
 import { R2Vault } from './r2';
 import { DurableVaultClient, FREE_TIER_SYNC_LIMITS, isTrackedR2Vault } from './vault-client';
 import { openVault } from './vault';
@@ -17,7 +17,11 @@ async function routes(request: Request, env: Env, ctx: ExecutionContext): Promis
   if (path === '/authorize') return authorise(request,env);
   if (path === '/' && request.method === 'GET') return new Response('Obsidian Semantic Engine. Private cloud notes, searchable through authenticated MCP at /mcp. See https://github.com/krshirkoohi/obsidian-semantic-engine for installation and privacy details.', {headers:{'Content-Type':'text/plain; charset=utf-8'}});
   if (!path.startsWith('/api/')) return new Response('Not found',{status:404});
-  if (!await secretMatches(request.headers.get('Authorization')?.replace(/^Bearer /,'') || '',env.SYNC_TOKEN)) throw new HttpError(401,'A valid device sync token is required.');
+  await assertNotRateLimited(request, env, 'api-auth-fail');
+  if (!await secretMatches(request.headers.get('Authorization')?.replace(/^Bearer /,'') || '',env.SYNC_TOKEN)) {
+    await rateLimit(request, env, { scope: 'api-auth-fail', limit: 30 });
+    throw new HttpError(401,'A valid device sync token is required.');
+  }
   if (path === '/api/config' && request.method === 'GET') return Response.json({backend:env.STORAGE_BACKEND || 'github',repository:env.GITHUB_REPOSITORY,branch:env.GITHUB_BRANCH,excluded_prefixes:openVault(env).excluded,vault_name:env.VAULT_NAME,delivery_receipts:env.STORAGE_BACKEND==='r2',attachments:env.STORAGE_BACKEND==='r2',delta_sync:env.STORAGE_BACKEND==='r2' && env.VAULT_ENGINE==='do' && Boolean(env.VAULT),sync_limits:FREE_TIER_SYNC_LIMITS});
   if (path === '/api/sync/delta' && request.method === 'GET') {
     if (env.STORAGE_BACKEND !== 'r2' || !env.VAULT) throw new HttpError(400, 'Delta sync requires R2 and VaultCoordinator.');
@@ -180,6 +184,7 @@ export default {
           request = new Request(request, { body });
         }
         if (request.method === 'POST' && ['/authorize', '/oauth/register'].includes(url.pathname)) await rateLimit(request, env);
+        if (request.method === 'POST' && url.pathname === '/oauth/token') await rateLimit(request, env, { limit: 40 });
         const scopes = ['notes:read', 'offline_access']; if (env.ENABLE_CHATGPT_WRITES === 'true') scopes.push('notes:write');
         const provider = new OAuthProvider<Env>({
           apiRoute: '/mcp', apiHandler: { fetch: (req, bindings, context) => handleMcp(req, bindings, context, (context as any).auth?.scope || []) },
