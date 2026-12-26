@@ -258,6 +258,10 @@ export class DurableVaultClient implements TrackedR2Vault {
   async outbox(limit = 8): Promise<{
     items: { seq: number; path: string; old_path: string | null; kind: 'note' | 'attachment'; sha: string; deleted: number; attempts: number }[];
     total_pending: number;
+    ready_pending: number;
+    deferred_count: number;
+    next_retry_at: number | null;
+    dead_letter_count: number;
     head_seq: number;
   }> {
     return this.json(`/outbox?limit=${Math.max(1, Math.min(32, limit))}`);
@@ -267,15 +271,25 @@ export class DurableVaultClient implements TrackedR2Vault {
     return this.json<{ acked: true }>('/outbox/ack', 'POST', { seq });
   }
 
-  async failOutbox(seq: number, error: string) {
-    return this.json<{ attempts: number; dead_lettered: boolean; next_retry_at: number }>('/outbox/fail', 'POST', { seq, error });
+  async failOutbox(seq: number, error: string, options?: { preserve_attempts?: boolean; defer_until_ms?: number }) {
+    return this.json<{ attempts: number; dead_lettered: boolean; deferred?: boolean; next_retry_at: number }>('/outbox/fail', 'POST', {
+      seq,
+      error,
+      ...(options?.preserve_attempts ? { preserve_attempts: true } : {}),
+      ...(options?.defer_until_ms !== undefined ? { defer_until_ms: options.defer_until_ms } : {}),
+    });
   }
 
-  async runMaintenance(force = false, nowMs?: number) {
-    return this.json<{ ran_backup: boolean; backup: { key: string; checksum: string; head_seq: number } | null; compacted: { compacted: number; min_retained_seq: number } }>(
+  async runMaintenance(force = false, nowMs?: number, retainBackups?: number) {
+    return this.json<{
+      ran_backup: boolean;
+      backup: { key: string; checksum: string; head_seq: number } | null;
+      pruned_backups: number;
+      compacted: { compacted: number; pruned_operations?: number; min_retained_seq: number };
+    }>(
       '/maintenance',
       'POST',
-      { force, ...(nowMs !== undefined ? { now_ms: nowMs } : {}) }
+      { force, ...(nowMs !== undefined ? { now_ms: nowMs } : {}), ...(retainBackups !== undefined ? { retain_backups: retainBackups } : {}) }
     );
   }
 }

@@ -13,8 +13,9 @@ import {
   sanitiseImportFilename,
   UPSTREAM_REPO,
   validateImportFile,
+  VECTORIZE_FREE_MAX_CHUNKS,
 } from '../shared-updates';
-import { escapeHtml, rateLimit, secretMatches } from './auth';
+import { assertNotRateLimited, constantTimeEqual, escapeHtml, listOAuthGrants, rateLimit, revokeAllOAuthGrants, revokeOAuthGrant, secretMatches } from './auth';
 import { requestSync } from './mcp';
 import { mirrorStatus } from './mirror';
 import { R2Vault } from './r2';
@@ -118,12 +119,22 @@ async function verifySession(request: Request, env: Env): Promise<boolean> {
 
 function assertSameOriginPost(request: Request, origin: string) {
   const reqOrigin = request.headers.get('Origin');
-  if (reqOrigin && reqOrigin !== origin) throw new HttpError(403, 'Invalid request origin.');
+  if (reqOrigin !== origin) throw new HttpError(403, 'Invalid request origin.');
 }
 
 export async function buildSafeDiagnostics(env: Env): Promise<Record<string, unknown>> {
   const status = await mirrorStatus(env) as {
-    sync?: { source_notes?: number; indexed_notes?: number; remaining?: number; complete?: boolean; last_attempt?: string };
+    sync?: {
+      source_notes?: number;
+      indexed_notes?: number;
+      remaining?: number;
+      deferred_count?: number;
+      dead_letter_count?: number;
+      quota_deferred?: boolean;
+      next_retry_at?: string | null;
+      complete?: boolean;
+      last_attempt?: string;
+    };
     last_complete?: { at?: string };
     last_error?: { at?: string };
     errors?: { error?: string }[];
@@ -131,6 +142,13 @@ export async function buildSafeDiagnostics(env: Env): Promise<Record<string, unk
   let r2NoteCount: number | null = null;
   let attachmentCount = 0;
   let attachmentBytes = 0;
+  let activeChunkCount = 0;
+  try {
+    const chunkRow = await env.DB.prepare('SELECT COUNT(*) AS n FROM chunks c JOIN notes n ON c.path = n.path WHERE n.active = 1').first<{ n: number }>();
+    activeChunkCount = chunkRow?.n ?? 0;
+  } catch {
+    activeChunkCount = 0;
+  }
   try {
     const vault = openVault(env);
     const listed = await vault.list();
@@ -145,6 +163,7 @@ export async function buildSafeDiagnostics(env: Env): Promise<Record<string, unk
   }
   // Strictly scrub note titles, paths, content and credentials.
   const errorCategories = [...new Set((status.errors || []).map(e => (e.error || 'unknown').slice(0, 80)))].slice(0, 10);
+  const vectorizeUsagePct = Number(((activeChunkCount / VECTORIZE_FREE_MAX_CHUNKS) * 100).toFixed(1));
   return {
     generated_at: new Date().toISOString(),
     version: APP_VERSION,
@@ -155,8 +174,15 @@ export async function buildSafeDiagnostics(env: Env): Promise<Record<string, unk
     attachment_count: attachmentCount,
     attachment_storage_mb: Number((attachmentBytes / (1024 * 1024)).toFixed(2)),
     free_tier_r2_limit_gb: 10,
+    active_chunk_count: activeChunkCount,
+    vectorize_free_chunk_limit: VECTORIZE_FREE_MAX_CHUNKS,
+    vectorize_usage_pct: vectorizeUsagePct,
     indexed_notes: status.sync?.indexed_notes ?? 0,
     remaining_to_index: status.sync?.remaining ?? 0,
+    deferred_to_index: status.sync?.deferred_count ?? 0,
+    dead_letter_count: status.sync?.dead_letter_count ?? 0,
+    quota_deferred: Boolean(status.sync?.quota_deferred),
+    next_retry_at: status.sync?.next_retry_at ?? null,
     index_complete: status.sync?.complete ?? false,
     last_complete_at: status.last_complete?.at ?? null,
     has_last_error: !!status.last_error,
@@ -169,17 +195,27 @@ export async function buildSafeDiagnostics(env: Env): Promise<Record<string, unk
 }
 
 export async function handleSupportDiagnostics(request: Request, env: Env): Promise<Response> {
+  await assertNotRateLimited(request, env, 'support-auth-fail');
   const rawToken = request.headers.get('Authorization')?.replace(/^Bearer\s+/i, '').trim() || '';
-  if (rawToken.length < 32) throw new HttpError(401, 'Support mode is disabled or token is missing.');
+  if (rawToken.length < 32) {
+    await rateLimit(request, env, { scope: 'support-auth-fail', limit: 20 });
+    throw new HttpError(401, 'Support mode is disabled or token is missing.');
+  }
   const storedRaw = await env.OAUTH_KV.get(SUPPORT_KEY);
-  if (!storedRaw) throw new HttpError(401, 'Support mode is not active.');
+  if (!storedRaw) {
+    await rateLimit(request, env, { scope: 'support-auth-fail', limit: 20 });
+    throw new HttpError(401, 'Support mode is not active.');
+  }
   const grant = JSON.parse(storedRaw) as SupportGrant;
   if (Date.now() > Date.parse(grant.expiresAt)) {
     await env.OAUTH_KV.delete(SUPPORT_KEY);
     throw new HttpError(401, 'Support mode session expired.');
   }
   const incomingHash = await digest(rawToken);
-  if (incomingHash !== grant.tokenHash) throw new HttpError(401, 'Invalid support token.');
+  if (!constantTimeEqual(incomingHash, grant.tokenHash)) {
+    await rateLimit(request, env, { scope: 'support-auth-fail', limit: 20 });
+    throw new HttpError(401, 'Invalid support token.');
+  }
   return Response.json(await buildSafeDiagnostics(env));
 }
 
@@ -291,7 +327,7 @@ ${errorMessage ? `<div class="warn">${escapeHtml(errorMessage)}</div>` : ''}
   return renderLayout('Sign In', body);
 }
 
-function renderWizardDashboard(env: Env, origin: string, supportActive: boolean, supportExpiresAt?: string, canRotateToken = false): Response {
+function renderWizardDashboard(env: Env, origin: string, supportActive: boolean, supportExpiresAt?: string, canRotateToken = false, oauthGrantCount = 0): Response {
   if (isPlaceholderSecret(env.SYNC_TOKEN)) {
     throw new HttpError(503, 'Device sync token is still a placeholder. Seal or rotate your token before pairing.');
   }
@@ -373,6 +409,16 @@ function renderWizardDashboard(env: Env, origin: string, supportActive: boolean,
     <strong>Stay inside Free Tier:</strong> Your defaults are tuned for a personal vault at $0/month. Confirm before enabling Workers Paid, storing over 10 GB in R2, or indexing thousands of notes in a single day.
   </div>
   <ul>${guardrailsHtml}</ul>
+</div>
+
+<div class="card">
+  <h2>Connected AI Clients &amp; OAuth Revocation</h2>
+  <p id="oauthStatus">Active OAuth connections: <strong>${oauthGrantCount}</strong>. Rotating your Owner Password stops new connections, while revoking here immediately invalidates existing OAuth access and refresh tokens.</p>
+  <div class="row">
+    <button class="danger" type="button" id="revokeOauthBtn">Revoke All OAuth Connections</button>
+    <button class="secondary" type="button" id="refreshOauthBtn">Refresh Connections</button>
+  </div>
+  <pre id="oauthOut" style="display:none"></pre>
 </div>
 
 <div class="card">
@@ -491,6 +537,29 @@ document.getElementById('copyDiagBtn').onclick = async () => {
   out.style.display = 'block';
   out.textContent = text;
 };
+const revokeOauthBtn = document.getElementById('revokeOauthBtn');
+if (revokeOauthBtn) revokeOauthBtn.onclick = async () => {
+  const r = await postJson('/setup/revoke-oauth', { all: true });
+  const out = document.getElementById('oauthOut');
+  const st = document.getElementById('oauthStatus');
+  out.style.display = 'block';
+  out.textContent = JSON.stringify(r.data, null, 2);
+  if (r.ok) {
+    st.innerHTML = 'Active OAuth connections: <strong>0</strong> (all OAuth grants and tokens revoked).';
+  }
+};
+const refreshOauthBtn = document.getElementById('refreshOauthBtn');
+if (refreshOauthBtn) refreshOauthBtn.onclick = async () => {
+  const res = await fetch('/setup/oauth-grants');
+  const d = await res.json().catch(() => ({}));
+  const out = document.getElementById('oauthOut');
+  const st = document.getElementById('oauthStatus');
+  out.style.display = 'block';
+  out.textContent = JSON.stringify(d, null, 2);
+  if (res.ok && typeof d.count === 'number') {
+    st.innerHTML = 'Active OAuth connections: <strong>' + d.count + '</strong>.';
+  }
+};
 const triggerBtn = document.getElementById('triggerUpdateBtn');
 if (triggerBtn) triggerBtn.onclick = async () => {
   const r = await postJson('/setup/trigger-update', {});
@@ -516,6 +585,7 @@ export async function handleSetupRoute(
     }
     if (path === '/setup/seal' && request.method === 'POST') {
       assertSameOriginPost(request, url.origin);
+      await rateLimit(request, runtime.env, { scope: 'setup-seal', limit: 10 });
       const existing = await runtime.env.OAUTH_KV.get(SEALED_CONFIG_KEY);
       if (existing) throw new HttpError(409, 'Vault is already sealed. Sign in with your Owner Password.');
       const form = await request.formData();
@@ -591,7 +661,30 @@ export async function handleSetupRoute(
     const rawSupport = await runtime.env.OAUTH_KV.get(SUPPORT_KEY);
     const grant = rawSupport ? (JSON.parse(rawSupport) as SupportGrant) : null;
     const active = !!grant && Date.now() < Date.parse(grant.expiresAt);
-    return renderWizardDashboard(runtime.env, origin, active, grant?.expiresAt, runtime.source === 'kv');
+    const oauthGrants = await listOAuthGrants(runtime.env).catch(() => []);
+    return renderWizardDashboard(runtime.env, origin, active, grant?.expiresAt, runtime.source === 'kv', oauthGrants.length);
+  }
+
+  if (path === '/setup/oauth-grants' && request.method === 'GET') {
+    const grants = await listOAuthGrants(runtime.env);
+    return Response.json({ count: grants.length, grants });
+  }
+
+  if (path === '/setup/revoke-oauth' && request.method === 'POST') {
+    assertSameOriginPost(request, origin);
+    const body = z.object({
+      all: z.boolean().optional(),
+      grant_id: z.string().min(8).max(128).optional(),
+    }).parse(await request.json().catch(() => ({})));
+    if (body.grant_id) {
+      const result = await revokeOAuthGrant(runtime.env, body.grant_id);
+      return Response.json({ revoked: true, scope: 'single', grant_id: body.grant_id, ...result });
+    }
+    if (body.all) {
+      const result = await revokeAllOAuthGrants(runtime.env);
+      return Response.json({ revoked: true, scope: 'all', ...result });
+    }
+    throw new HttpError(400, 'Specify { "all": true } or { "grant_id": "..." }.');
   }
 
   if (path === '/setup/rotate-token' && request.method === 'POST') {

@@ -46,7 +46,17 @@ export async function parseNote(path: string, sha: string, text: string): Promis
     const mark = line.match(/^\s*(`{3,}|~{3,})/);
     if (mark) { if (!inCode) { inCode = true; fence = mark[1][0]; } else if (mark[1][0] === fence) inCode = false; }
     if (!inCode && !mark) {
-      if (/^#{1,6}\s+/.test(line)) { await flush(i); heading = line.replace(/^#{1,6}\s+/, '').replace(/\s+#+$/, ''); }
+      const headingMatch = line.match(/^(#{1,6})\s+/);
+      if (headingMatch) {
+        const level = headingMatch[1].length;
+        const currentLen = buffer.join('\n').trim().length;
+        // Always split on # / ## sections; coalesce tiny deep subheadings (###-######)
+        // while the current buffer is short (< 400 chars) to avoid tiny fragment vectors.
+        if (level <= 2 || currentLen >= 400) {
+          await flush(i);
+          heading = line.replace(/^#{1,6}\s+/, '').replace(/\s+#+$/, '');
+        }
+      }
       const scan = line.replace(/`[^`]*`/g, '');
       for (const m of scan.matchAll(/\[\[([^\]|]+)(?:\|[^\]]*)?\]\]/g)) links.add(m[1].split('#')[0]);
       for (const m of scan.matchAll(/\[[^\]]*\]\(([^\s)]+)(?:\s+"[^"]*")?\)/g)) {

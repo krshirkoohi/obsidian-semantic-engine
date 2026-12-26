@@ -25,7 +25,9 @@ Use synthetic data only, in a new isolated deployment, with production untouched
 - [ ] PDF and other binary files are rejected by setup import and never appear in search as raw text.
 - [ ] Authenticated attachment PUT and GET return identical bytes and hash; unauthenticated requests return 401.
 - [ ] Updates show installed version, latest version and plain-English changelog, with honest offline fallback.
-- [ ] Support Mode starts off, shows active state when enabled, diagnostics contain counts only, and revoke works immediately.
+- [ ] Support Mode starts off, shows active state when enabled, diagnostics contain counts only (including Vectorize chunk usage and quota status), and revoke works immediately.
+- [ ] OAuth revocation from `/setup` immediately invalidates existing MCP access and refresh tokens.
+- [ ] Cloudflare Free-tier guardrails checked: Vectorize chunk count below 13,020 (~5M dims), daily R2 backups bounded to latest 14, and Cloudflare Dashboard Spending Limits / Budget Alerts configured.
 - [ ] Record exact errors, timing and cleanup list. Do not delete test resources without owner approval.
 
 ## Physical device acceptance

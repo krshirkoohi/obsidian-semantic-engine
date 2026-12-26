@@ -17,7 +17,7 @@ The installer excludes private credentials from Git. URLs and distributable plug
 
 All `/api/*` routes require a device token; MCP requires verified OAuth. Missing configuration fails closed. Old unauthenticated SSE/message routes are absent. The server accepts no arbitrary URL, SQL or shell command from notes/tools.
 
-Consent uses a browser-bound, one-use handle and secure cookie. POSTs require the configured origin. Client names and domains are escaped. Connection attempts are rate-limited; responses disable caching and framing. GitHub redirects are not followed with credentials.
+Consent uses a browser-bound, one-use handle and secure cookie. POSTs require the configured origin (including `/setup/*` state-changing routes). Client names and domains are escaped. Connection attempts, OAuth token exchanges, setup sealing, and failed `/api/*` or `/support/diagnostics` auth attempts are rate-limited with an in-isolate fast path to protect D1 write quotas; responses disable caching and framing. GitHub redirects are not followed with credentials.
 
 Only safe relative paths are eligible. Hidden folders, reserved filesystem names, symlinks, excluded paths and conflict copies are omitted. Setup import accepts only Markdown, plain text and HTML note exports and rejects binary files. Attachment sync accepts supported lightweight file types up to 10 MiB and indexes metadata only. Writes check revisions. Request and note sizes are bounded. Stale vector hits must resolve to an active D1 chunk.
 
@@ -25,7 +25,7 @@ Only safe relative paths are eligible. Hidden folders, reserved filesystem names
 
 Exclusions and deletion do not erase previous R2 revisions or Git history, provider backups or tool results. Use provider data-removal procedures when necessary.
 
-Rotating the owner password prevents new connections with that password but does not revoke existing OAuth grants. Revoke those separately. Rotating the device token disconnects devices using it. Setting `ENABLE_CHATGPT_WRITES=false` suppresses write tools even for an earlier write-authorised token.
+Rotating the owner password prevents new connections with that password but does not revoke existing OAuth grants. Revoke individual or all OAuth grants immediately from `/setup` (**Revoke All OAuth Connections**), which deletes active OAuth grants and access/refresh tokens while preserving your vault configuration. Rotating the device token disconnects devices using it. Setting `ENABLE_CHATGPT_WRITES=false` suppresses write tools even for an earlier write-authorised token.
 
 Notes can contain prompt injection. They are returned as data, with client instructions to treat them accordingly. This is not a guarantee that every AI client ignores malicious text. Prefer read-only access where writes are unnecessary.
 
