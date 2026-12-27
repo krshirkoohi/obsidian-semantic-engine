@@ -201,12 +201,12 @@ describe('R2 vault with real local R2, OAuth, sync and indexing',()=>{
   it('shares device notes across independent authenticated MCP clients and indexes edits',async()=>{
     const created=await h.api('/api/note','PUT',{path:'Ideas.md',content:'# Ideas\nUnique lemon chicken experiment. [[Test]]',expected_sha:null});
     expect(created.status).toBe(200);
+    const {sha}=await created.json() as any;
     expect((await h.sync()).complete).toBe(true);
     const reader=await token(),writer=await token(true);
     const found=await rpc(reader.access_token,'tools/call',{name:'search',arguments:{query:'lemon chicken'}});
     expect(found.body.result.content[0].text).toContain('Ideas.md');
     expect(found.body.result.content[0].text).toContain('obsidian://open');
-    const {sha}=await created.json() as any;
     const edit=await rpc(writer.access_token,'tools/call',{name:'write_note',arguments:{path:'Ideas.md',content:'# Updated\nPurple telescope. [[Test]]',expected_sha:sha}});
     expect(edit.body.result.isError).not.toBe(true);
     const read=await rpc(reader.access_token,'tools/call',{name:'get_note',arguments:{path:'Ideas.md'}});
