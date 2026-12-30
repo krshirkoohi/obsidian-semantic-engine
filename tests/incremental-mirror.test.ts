@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { createHash, randomBytes } from 'node:crypto';
 import { harness, ORIGIN, PASSWORD } from './helpers';
+import { vaultDoName } from '../src/worker/vault-do';
 
 async function oauthToken(h: Awaited<ReturnType<typeof harness>>) {
   const reg = (await (
@@ -136,4 +137,29 @@ describe('Phase 3: Incremental outbox mirror, targeted link graph and R2-backed 
       await h.close();
     }
   });
+  it('does not acknowledge indexing via MCP until the durable outbox work is settled', async () => {
+    const h = await harness('r2', { VAULT_ENGINE: 'do' });
+    try {
+      const access = await oauthToken(h);
+      const ns = h.bindings.VAULT as DurableObjectNamespace;
+      const stub = ns.get(ns.idFromName(vaultDoName({ tenantId: 'default', vaultId: 'default' })));
+      const op = { op_id: 'index-receipt-check-001', kind: 'write', path: 'Receipt.md',
+        expected_sha: null, content: 'Synthetic pending index receipt' };
+      const committed = await (await stub.fetch('https://vault.internal/mutate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Tenant-Id': 'default', 'X-Vault-Id': 'default' },
+        body: JSON.stringify(op),
+      })).json() as { sha: string; seq: number };
+      // Model the exact boundary after D1 commits but before vector/link work
+      // finishes: the row has the current SHA, while the outbox is still pending.
+      await h.db.prepare('INSERT INTO notes(path,sha,source_commit,title,content,properties,tags,aliases,indexed_at) VALUES(?,?,?,?,?,?,?,?,?)')
+        .bind(op.path, committed.sha, String(committed.seq), 'Receipt', '', '{}', '[]', '[]', new Date().toISOString()).run();
+      const pending = await rpc(h, access, 'get_write_status', { operation_id: op.op_id });
+      expect(pending).toMatchObject({ cloud_committed: true, delivery: 'pending', index_state: 'pending', index_outbox_state: 'pending' });
+      expect((await h.sync()).complete).toBe(true);
+      const indexed = await rpc(h, access, 'get_write_status', { operation_id: op.op_id });
+      expect(indexed).toMatchObject({ cloud_committed: true, delivery: 'pending', index_state: 'indexed', index_outbox_state: 'settled' });
+    } finally { await h.close(); }
+  });
+
 });

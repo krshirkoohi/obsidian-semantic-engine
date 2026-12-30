@@ -133,6 +133,7 @@ export async function buildSafeDiagnostics(env: Env): Promise<Record<string, unk
       quota_deferred?: boolean;
       next_retry_at?: string | null;
       complete?: boolean;
+      freshness_unknown?: boolean;
       last_attempt?: string;
     };
     last_complete?: { at?: string };
@@ -178,10 +179,11 @@ export async function buildSafeDiagnostics(env: Env): Promise<Record<string, unk
     vectorize_free_chunk_limit: VECTORIZE_FREE_MAX_CHUNKS,
     vectorize_usage_pct: vectorizeUsagePct,
     indexed_notes: status.sync?.indexed_notes ?? 0,
-    remaining_to_index: status.sync?.remaining ?? 0,
-    deferred_to_index: status.sync?.deferred_count ?? 0,
-    dead_letter_count: status.sync?.dead_letter_count ?? 0,
-    quota_deferred: Boolean(status.sync?.quota_deferred),
+    remaining_to_index: status.sync?.remaining ?? (status.sync?.freshness_unknown ? null : 0),
+    deferred_to_index: status.sync?.deferred_count ?? (status.sync?.freshness_unknown ? null : 0),
+    dead_letter_count: status.sync?.dead_letter_count ?? (status.sync?.freshness_unknown ? null : 0),
+    quota_deferred: status.sync?.quota_deferred ?? (status.sync?.freshness_unknown ? null : false),
+    freshness_unknown: Boolean(status.sync?.freshness_unknown),
     next_retry_at: status.sync?.next_retry_at ?? null,
     index_complete: status.sync?.complete ?? false,
     last_complete_at: status.last_complete?.at ?? null,

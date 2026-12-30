@@ -1,6 +1,7 @@
 import { openVault } from './vault';
 import { R2Vault } from './r2';
 import { DurableVaultClient } from './vault-client';
+import type { IndexQueueStatus } from './vault-do';
 import { parseNote, resolveLink } from './markdown';
 import type { Env } from './types';
 import { digest, MAX_NOTE_BYTES, type RemoteAttachment } from '../shared';
@@ -28,11 +29,14 @@ async function indexNote(env: Env, path: string, sha: string, commit: string, co
   const parsed = await parseNote(path, sha, content);
   // Each model input is bounded below the 512-token model context for ordinary prose.
   // Unusually dense text can still be token-truncated by the model; full text stays in R2/D1.
+  const pendingVectors: { id: string; values: number[] }[][] = [];
   for (let i = 0; i < parsed.chunks.length; i += 20) {
     const part = parsed.chunks.slice(i, i + 20);
     const metadata = JSON.stringify({tags:parsed.tags,aliases:parsed.aliases,properties:parsed.properties}).slice(0,200);
     const vectors = await embed(env, part.map(c => `${parsed.title.slice(0, 80)}\n${c.heading.slice(0, 80)}\n${metadata}\n${c.content}`));
-    await env.VECTORIZE.upsert(part.map((c, j) => ({ id: c.id, values: vectors[j] })));
+    const items = part.map((c, j) => ({ id: c.id, values: vectors[j] }));
+    if (storeContent) await env.VECTORIZE.upsert(items);
+    else pendingVectors.push(items);
   }
   const storedContent = storeContent ? content : '';
   const queries = [
@@ -47,13 +51,17 @@ async function indexNote(env: Env, path: string, sha: string, commit: string, co
     ...parsed.chunks.map(c => env.DB.prepare('DELETE FROM vector_gc WHERE id=?').bind(c.id)),
   ];
   await env.DB.batch(queries);
+  // For the durable outbox, record chunk IDs before publishing vectors. If D1 rejects
+  // its write, no orphan vectors are created; if vector publishing fails, the still
+  // pending event retries it (or a later revision retires those recorded chunk IDs).
+  for (const items of pendingVectors) await env.VECTORIZE.upsert(items);
 }
 function formatBytes(bytes: number): string {
   if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
   return `${bytes} B`;
 }
-async function indexAttachment(env: Env, att: RemoteAttachment, commit: string) {
+async function indexAttachment(env: Env, att: RemoteAttachment, commit: string, durable = false) {
   const filename = att.path.split('/').pop() || att.path;
   const title = filename.replace(/\.[^.]+$/, '') || filename;
   const folder = att.path.includes('/') ? att.path.slice(0, att.path.lastIndexOf('/')) : '';
@@ -62,7 +70,8 @@ async function indexAttachment(env: Env, att: RemoteAttachment, commit: string) 
   const tags = [att.type.toLowerCase(), 'attachment'];
   const props = { attachment: true, file_type: att.type, mime: att.mime, size_bytes: att.size };
   const vectors = await embed(env, [`${title.slice(0, 80)}\n${att.type} attachment\n${summary}`]);
-  await env.VECTORIZE.upsert([{ id: chunkId, values: vectors[0] }]);
+  const items = [{ id: chunkId, values: vectors[0] }];
+  if (!durable) await env.VECTORIZE.upsert(items);
   await env.DB.batch([
     env.DB.prepare('INSERT OR IGNORE INTO vector_gc(id) SELECT id FROM chunks WHERE path=?').bind(att.path),
     env.DB.prepare('DELETE FROM chunks WHERE path=?').bind(att.path),
@@ -74,12 +83,15 @@ async function indexAttachment(env: Env, att: RemoteAttachment, commit: string) 
     env.DB.prepare('DELETE FROM index_errors WHERE path=?').bind(att.path),
     env.DB.prepare('DELETE FROM vector_gc WHERE id=?').bind(chunkId),
   ]);
+  if (durable) await env.VECTORIZE.upsert(items);
 }
 async function collectGarbage(env: Env, limit = 1000) {
-  const ids = await env.DB.prepare('SELECT id FROM vector_gc LIMIT ?').bind(limit).all<{id: string}>();
-  if (!ids.results.length) return;
-  await env.VECTORIZE.deleteByIds(ids.results.map(x => x.id));
-  await env.DB.batch(ids.results.map(x => env.DB.prepare('DELETE FROM vector_gc WHERE id=?').bind(x.id)));
+  const ids = await env.DB.prepare('SELECT id FROM vector_gc LIMIT ?').bind(limit + 1).all<{id: string}>();
+  const batch = ids.results.slice(0, limit);
+  if (!batch.length) return false;
+  await env.VECTORIZE.deleteByIds(batch.map(x => x.id));
+  await env.DB.batch(batch.map(x => env.DB.prepare('DELETE FROM vector_gc WHERE id=?').bind(x.id)));
+  return ids.results.length > limit;
 }
 async function updateLinksForPaths(env: Env, changedPaths: string[]) {
   if (!changedPaths.length) return;
@@ -153,90 +165,152 @@ async function updateLinksForPaths(env: Env, changedPaths: string[]) {
   }
   for (let i = 0; i < queries.length; i += 50) await env.DB.batch(queries.slice(i, i + 50));
 }
-async function syncMirrorFromOutbox(env: Env, vault: DurableVaultClient) {
-  const started = Date.now();
-  const batch = await vault.outbox(8);
-  const changedPaths = new Set<string>();
-  let processed = 0, failed = 0;
-  let quotaDeferred = false;
-  let deferredUntilMs: number | null = batch.next_retry_at ?? null;
-  for (const item of batch.items) {
-    if (Date.now() - started > 20000) break;
-    try {
-      if (item.old_path) {
-        await retire(env, item.old_path, true);
-        changedPaths.add(item.old_path);
-      }
-      if (item.deleted) {
-        await retire(env, item.path, true);
-      } else if (item.kind === 'attachment') {
-        const atts = (await vault.listAttachments()).attachments;
-        const att = atts.find(a => a.path === item.path);
-        if (att) await indexAttachment(env, att, String(batch.head_seq));
-      } else {
-        const content = await vault.blob(item.sha);
-        if (new TextEncoder().encode(content).length > MAX_NOTE_BYTES) throw new Error('Note is too large.');
-        await indexNote(env, item.path, item.sha, String(batch.head_seq), content, false);
-      }
-      changedPaths.add(item.path);
-      await vault.ackOutbox(item.seq);
-      processed++;
-    } catch (err) {
-      failed++;
-      const msg = err instanceof Error ? err.message : 'Index failed.';
-      const quotaKind = classifyQuotaError(err);
-      if (quotaKind) {
-        const deferUntil = quotaKind === 'daily_quota' ? nextUtcResetMs() : Date.now() + 15 * 60_000;
-        const userMessage = quotaKind === 'daily_quota'
-          ? 'Cloudflare Free-tier daily quota reached. Indexing is paused and will resume automatically after 00:00 UTC.'
-          : 'Cloudflare rate limit reached. Indexing is paused and will retry automatically in 15 minutes.';
-        await env.DB.prepare('INSERT OR REPLACE INTO index_errors(path,sha,error,attempted_at) VALUES(?,?,?,?)')
-          .bind(item.path, item.sha, userMessage, new Date().toISOString())
-          .run()
-          .catch(() => {});
-        await vault.failOutbox(item.seq, msg, { preserve_attempts: true, defer_until_ms: deferUntil });
-        quotaDeferred = true;
-        deferredUntilMs = deferredUntilMs ? Math.min(deferredUntilMs, deferUntil) : deferUntil;
-        // Stop immediately on quota/rate-limit exhaustion instead of burning retries on remaining batch items.
-        break;
-      }
-      await env.DB.prepare('INSERT OR REPLACE INTO index_errors(path,sha,error,attempted_at) VALUES(?,?,?,?)')
-        .bind(item.path, item.sha, 'Could not index this revision. Check note size/YAML and Cloudflare AI/Vectorize bindings.', new Date().toISOString())
-        .run();
-      await vault.failOutbox(item.seq, msg);
-    }
-  }
-  if (changedPaths.size > 0) await updateLinksForPaths(env, [...changedPaths]);
-  let gcPending = false;
-  try { await collectGarbage(env, 200); } catch { gcPending = true; }
-  const remaining = Math.max(0, batch.total_pending - processed);
-  const readyRemaining = Math.max(0, (batch.ready_pending ?? batch.total_pending) - processed - failed);
-  const deferredCount = (batch.deferred_count ?? 0) + (quotaDeferred ? 1 : 0);
-  const indexedRow = await env.DB.prepare('SELECT COUNT(*) AS n FROM notes WHERE active=1').first<{n: number}>();
-  const indexedNotes = indexedRow?.n ?? 0;
-  const report = {
-    source_commit: String(batch.head_seq),
-    source_notes: indexedNotes + remaining,
+function quotaRetryAt(err: unknown): number | null {
+  const kind = classifyQuotaError(err);
+  return kind === 'daily_quota' ? nextUtcResetMs() : kind === 'rate_limit' ? Date.now() + 15 * 60_000 : null;
+}
+
+function queueReport(queue: IndexQueueStatus, indexedNotes: number, processed: number, failed: number, gcPending: boolean) {
+  const paused = queue.quota_pause_until !== null;
+  const remaining = queue.total_pending + queue.dead_letter_count;
+  return {
+    source_commit: String(queue.head_seq),
+    source_notes: queue.source_notes,
     indexed_notes: indexedNotes,
     remaining,
-    deferred_count: deferredCount,
-    dead_letter_count: batch.dead_letter_count ?? 0,
-    quota_deferred: quotaDeferred || deferredCount > 0,
-    next_retry_at: deferredUntilMs ? new Date(deferredUntilMs).toISOString() : null,
+    deferred_count: paused ? queue.total_pending : queue.deferred_count,
+    dead_letter_count: queue.dead_letter_count,
+    quota_deferred: paused,
+    next_retry_at: queue.next_retry_at === null ? null : new Date(queue.next_retry_at).toISOString(),
     failed_this_batch: failed,
     processed,
     last_attempt: new Date().toISOString(),
     gc_pending: gcPending,
-    complete: remaining === 0,
+    complete: remaining === 0 && !paused && !gcPending && indexedNotes === queue.source_notes,
   };
-  try {
-    await state(env, 'sync', report);
-    if (!remaining) await state(env, 'last_complete', { commit: String(batch.head_seq), at: new Date().toISOString() });
-    await env.DB.prepare("DELETE FROM state WHERE key='last_error'").run();
-  } catch (err) {
-    if (!quotaDeferred && !classifyQuotaError(err)) throw err;
+}
+
+async function syncMirrorFromOutbox(env: Env, vault: DurableVaultClient) {
+  const started = Date.now();
+  const batch = await vault.outbox(8);
+  const countIndexed = async () => (await env.DB.prepare('SELECT COUNT(*) AS n FROM notes WHERE active=1').first<{n: number}>())?.n ?? 0;
+  // This pause is stored in the authoritative vault DO, not in the failing D1
+  // database. A cron, manual refresh, alarm, restart or new write cannot bypass it.
+  if (batch.quota_pause_until !== null) {
+    return { ...queueReport(batch, await countIndexed(), 0, 0, false), continue: false };
   }
-  return { ...report, continue: !quotaDeferred && readyRemaining > 0 };
+
+  const changedPaths = new Set<string>();
+  const ack: number[] = [];
+  let processed = 0, failed = 0;
+  let paused = false;
+  let attachments: RemoteAttachment[] | undefined;
+  for (const item of batch.items) {
+    if (Date.now() - started > 20000) break;
+    try {
+      if (item.old_path && item.retire_old_path) {
+        await retire(env, item.old_path, true);
+        changedPaths.add(item.old_path);
+      }
+      // Do not replay an obsolete event. The current head (including its
+      // tombstone) is indexed by its own event; a newer write queued while this
+      // batch runs will leave the status incomplete until its event is processed.
+      if (item.current) {
+        if (item.deleted) {
+          await retire(env, item.path, true);
+        } else if (item.kind === 'attachment') {
+          attachments ??= (await vault.listAttachments()).attachments;
+          const att = attachments.find(a => a.path === item.path && a.sha === item.sha);
+          if (att) await indexAttachment(env, att, String(item.seq), true);
+          // A newer attachment mutation has its own pending event.
+        } else {
+          const content = await vault.blob(item.sha);
+          if (new TextEncoder().encode(content).length > MAX_NOTE_BYTES) throw new Error('Note is too large.');
+          await indexNote(env, item.path, item.sha, String(item.seq), content, false);
+        }
+        changedPaths.add(item.path);
+      }
+      ack.push(item.seq);
+    } catch (err) {
+      failed++;
+      const message = err instanceof Error ? err.message : 'Index failed.';
+      const retryAt = quotaRetryAt(err);
+      if (retryAt !== null) {
+        // Preserve attempts and pause the entire vault atomically in DO storage.
+        // Do not attempt to record quota errors in the D1 database that just failed.
+        await vault.failOutbox(item.seq, message, { preserve_attempts: true, defer_until_ms: retryAt });
+        paused = true;
+        break;
+      }
+      await vault.failOutbox(item.seq, message);
+      try {
+        await env.DB.prepare('INSERT OR REPLACE INTO index_errors(path,sha,error,attempted_at) VALUES(?,?,?,?)')
+          .bind(item.path, item.sha, 'Could not index this revision. Check note size/YAML and Cloudflare AI/Vectorize bindings.', new Date().toISOString())
+          .run();
+      } catch (reportError) {
+        const retryAt = quotaRetryAt(reportError);
+        if (retryAt === null) throw reportError;
+        await vault.pauseOutbox(retryAt);
+        paused = true;
+        break;
+      }
+    }
+  }
+
+  // Link updates are part of the event's durable work. If they fail or the
+  // process stops here, every unacknowledged event is replayable after restart.
+  // Batch acknowledgement also reduces DO subrequests on the free tier.
+  if (!paused) {
+    try {
+      if (changedPaths.size) await updateLinksForPaths(env, [...changedPaths]);
+      if (ack.length) {
+        await vault.ackOutbox(ack);
+        processed = ack.length;
+      }
+    } catch (err) {
+      const retryAt = quotaRetryAt(err);
+      if (retryAt === null) throw err;
+      await vault.pauseOutbox(retryAt);
+      failed++;
+      paused = true;
+    }
+  }
+
+  let gcPending = false;
+  let gcMore = false;
+  if (!paused) {
+    try {
+      gcMore = await collectGarbage(env, 200);
+      gcPending = gcMore;
+    } catch (err) {
+      gcPending = true;
+      const retryAt = quotaRetryAt(err);
+      if (retryAt !== null) {
+        await vault.pauseOutbox(retryAt);
+        paused = true;
+      }
+    }
+  }
+  let queue = await vault.indexStatus();
+  const indexedNotes = await countIndexed();
+  let report = queueReport(queue, indexedNotes, processed, failed, gcPending);
+  if (!paused && queue.quota_pause_until === null) {
+    try {
+      // Publish the successful checkpoint and status in a single D1 transaction.
+      const statements = [env.DB.prepare('INSERT OR REPLACE INTO state(key,value) VALUES (?,?)').bind('sync', JSON.stringify(report))];
+      if (report.complete) statements.push(env.DB.prepare('INSERT OR REPLACE INTO state(key,value) VALUES (?,?)')
+        .bind('last_complete', JSON.stringify({ commit: String(queue.head_seq), at: report.last_attempt })));
+      statements.push(env.DB.prepare("DELETE FROM state WHERE key='last_error'"));
+      await env.DB.batch(statements);
+    } catch (err) {
+      const retryAt = quotaRetryAt(err);
+      if (retryAt === null) throw err;
+      await vault.pauseOutbox(retryAt);
+      queue = await vault.indexStatus();
+      report = queueReport(queue, indexedNotes, processed, failed, gcPending);
+    }
+  }
+  return { ...report, continue: queue.quota_pause_until === null && (queue.ready_pending > 0 || gcMore) };
 }
 async function rebuildLinks(env: Env) {
   const notes = await env.DB.prepare('SELECT path,aliases FROM notes WHERE active=1').all<{path: string; aliases: string}>();
@@ -301,9 +375,54 @@ export async function syncMirror(env: Env) {
   return { ...report, continue: pending.length > processed + failed };
 }
 export async function mirrorStatus(env: Env) {
-  const rows = await env.DB.prepare('SELECT key,value FROM state').all<{key: string; value: string}>();
-  const errors = await env.DB.prepare('SELECT path,error,attempted_at FROM index_errors ORDER BY attempted_at DESC LIMIT 20').all();
-  return { ...Object.fromEntries(rows.results.map(r => [r.key, JSON.parse(r.value)])), errors: errors.results, vector_consistency: 'eventual', freshness_note: 'Search reflects the indexed snapshot. Use get_note for the current vault revision.' };
+  const durable = env.STORAGE_BACKEND === 'r2' && env.VAULT_ENGINE === 'do' && Boolean(env.VAULT);
+  let saved: Record<string, any> = {};
+  let errors: unknown[] = [];
+  let mirrorReadable = true;
+  try {
+    const rows = await env.DB.prepare('SELECT key,value FROM state').all<{key: string; value: string}>();
+    saved = Object.fromEntries(rows.results.map(r => [r.key, JSON.parse(r.value)]));
+    errors = (await env.DB.prepare('SELECT path,error,attempted_at FROM index_errors ORDER BY attempted_at DESC LIMIT 20').all()).results;
+  } catch (err) {
+    if (!durable) throw err;
+    mirrorReadable = false;
+  }
+  const status = { ...saved, errors, vector_consistency: 'eventual', freshness_note: 'Search reflects the indexed snapshot. Use get_note for the current vault revision.' };
+  if (!durable) return status;
+
+  // A failed D1 status write must never leave a falsely green status. Read the
+  // durable queue and live head independently of D1. The D1 checkpoint remains
+  // historical, rather than pretending it describes the newest source.
+  try {
+    const queue = await new DurableVaultClient(env).indexStatus();
+    const paused = queue.quota_pause_until !== null;
+    const remaining = queue.total_pending + queue.dead_letter_count;
+    const checkpointMatches = saved.last_complete?.commit === String(queue.head_seq);
+    const complete = mirrorReadable && checkpointMatches && saved.sync?.complete === true
+      && remaining === 0 && !paused && !saved.sync?.gc_pending && !saved.last_error
+      && saved.sync?.indexed_notes === queue.source_notes;
+    return {
+      ...status,
+      sync: {
+        ...saved.sync,
+        source_commit: String(queue.head_seq),
+        source_notes: queue.source_notes,
+        remaining,
+        deferred_count: paused ? queue.total_pending : queue.deferred_count,
+        dead_letter_count: queue.dead_letter_count,
+        quota_deferred: paused,
+        next_retry_at: queue.next_retry_at === null ? null : new Date(queue.next_retry_at).toISOString(),
+        freshness_unknown: !mirrorReadable,
+        complete,
+      },
+    };
+  } catch {
+    return {
+      ...status,
+      sync: { ...saved.sync, remaining: null, deferred_count: null, dead_letter_count: null,
+        quota_deferred: null, next_retry_at: null, freshness_unknown: true, complete: false },
+    };
+  }
 }
 export class MirrorCoordinator {
   private active: Promise<unknown> | null = null;
@@ -316,7 +435,7 @@ export class MirrorCoordinator {
         if (result.continue) await this.ctx.storage.setAlarm(Date.now() + 30000);
         return result;
       } catch {
-        await state(this.env, 'last_error', { at: new Date().toISOString(), message: 'Mirror refresh failed. Check vault storage access and Cloudflare bindings.' });
+        await state(this.env, 'last_error', { at: new Date().toISOString(), message: 'Mirror refresh failed. Check vault storage access and Cloudflare bindings.' }).catch(() => {});
         throw new Error('Mirror refresh failed.');
       }
     })();

@@ -72,8 +72,18 @@ export async function handleMcp(request: Request, env: Env, ctx: ExecutionContex
       });
       tool('get_write_status', 'Check cloud commit and device delivery receipts for an operation. Pending means no device receipt; superseded means a newer revision exists. Receipts do not prove every device synced.', z.object({operation_id:operationIdSchema}), async ({operation_id})=>{
         const status=await vault.operationStatus(operation_id);
-        const indexed=await env.DB.prepare('SELECT sha,active FROM notes WHERE path=?').bind(status.path).first<{sha:string;active:number}>();
-        return {...status,index_state:!status.current?'superseded':status.deleted?(!indexed||!indexed.active?'removed':'pending'):(indexed?.active&&indexed.sha===status.sha?'indexed':'pending'),vector_consistency:'eventual'};
+        // A matching D1 row alone does not prove the vector and link work was
+        // committed. Do not let an index failure obscure the cloud/device receipt.
+        if (!status.current) return {...status,index_state:'superseded',vector_consistency:'eventual'};
+        if (status.index_outbox_state === 'pending' || status.index_outbox_state === 'dead_lettered') {
+          return {...status,index_state:'pending',vector_consistency:'eventual'};
+        }
+        try {
+          const indexed=await env.DB.prepare('SELECT sha,active FROM notes WHERE path=?').bind(status.path).first<{sha:string;active:number}>();
+          return {...status,index_state:status.deleted?(!indexed||!indexed.active?'removed':'pending'):(indexed?.active&&indexed.sha===status.sha?'indexed':'pending'),vector_consistency:'eventual'};
+        } catch {
+          return {...status,index_state:'unknown',vector_consistency:'eventual'};
+        }
       });
     } else {
       tool('write_note', 'Create or replace a Markdown note when the user requests it. Read the full current note first. expected_sha is the live revision, or null only to create a new path. A conflict rejects the edit.', writeSchema, async ({path,content,expected_sha}) => {

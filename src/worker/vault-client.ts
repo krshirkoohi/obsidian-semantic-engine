@@ -1,7 +1,7 @@
 import { attachmentPath, HttpError, included, includedAttachment, notePath, type RemoteAttachment, type RemoteNote } from '../shared';
 import type { Env } from './types';
 import type { Delivery, OperationInput } from './r2';
-import { DEFAULT_VAULT_SCOPE, r2RevisionKey, validateScope, vaultDoName, type JournalEvent, type VaultMutationInput, type VaultScope } from './vault-do';
+import { DEFAULT_VAULT_SCOPE, r2RevisionKey, validateScope, vaultDoName, type IndexOutboxItem, type IndexQueueStatus, type JournalEvent, type VaultMutationInput, type VaultScope } from './vault-do';
 
 export const FREE_TIER_SYNC_LIMITS = {
   max_push_batch: 20,
@@ -255,20 +255,20 @@ export class DurableVaultClient implements TrackedR2Vault {
     return this.json<Record<string, unknown>>('/stats');
   }
 
-  async outbox(limit = 8): Promise<{
-    items: { seq: number; path: string; old_path: string | null; kind: 'note' | 'attachment'; sha: string; deleted: number; attempts: number }[];
-    total_pending: number;
-    ready_pending: number;
-    deferred_count: number;
-    next_retry_at: number | null;
-    dead_letter_count: number;
-    head_seq: number;
-  }> {
+  async outbox(limit = 8): Promise<IndexQueueStatus & { items: IndexOutboxItem[] }> {
     return this.json(`/outbox?limit=${Math.max(1, Math.min(32, limit))}`);
   }
 
-  async ackOutbox(seq: number) {
-    return this.json<{ acked: true }>('/outbox/ack', 'POST', { seq });
+  async indexStatus(): Promise<IndexQueueStatus> {
+    return this.json('/outbox/status');
+  }
+
+  async pauseOutbox(until: number) {
+    return this.json<{ quota_pause_until: number }>('/outbox/pause', 'POST', { defer_until_ms: until });
+  }
+
+  async ackOutbox(seqs: number[]) {
+    return this.json<{ acked: true }>('/outbox/ack', 'POST', { seqs });
   }
 
   async failOutbox(seq: number, error: string, options?: { preserve_attempts?: boolean; defer_until_ms?: number }) {

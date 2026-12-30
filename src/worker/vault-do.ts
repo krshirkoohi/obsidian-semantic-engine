@@ -95,6 +95,30 @@ export interface JournalEvent {
   at: string;
 }
 
+/** Current indexing queue state. Unlike the D1 mirror, this survives a D1 write outage. */
+export interface IndexQueueStatus {
+  head_seq: number;
+  source_notes: number;
+  total_pending: number;
+  ready_pending: number;
+  deferred_count: number;
+  dead_letter_count: number;
+  quota_pause_until: number | null;
+  next_retry_at: number | null;
+}
+
+export interface IndexOutboxItem {
+  seq: number;
+  path: string;
+  old_path: string | null;
+  kind: 'note' | 'attachment';
+  sha: string;
+  deleted: number;
+  attempts: number;
+  current: boolean;
+  retire_old_path: boolean;
+}
+
 type HeadRow = {
   path: string;
   path_lower: string;
@@ -245,6 +269,52 @@ export class VaultCoordinator {
 
   private setMeta(key: string, value: string) {
     this.sql().exec('INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)', key, value);
+  }
+
+  private indexQueueStatus(now = Date.now()): IndexQueueStatus {
+    const sql = this.sql();
+    const pause = Number(this.getMeta('index_pause_until') || '0');
+    const pauseUntil = pause > now ? pause : null;
+    const counts = sql.exec<{ pending: number; ready: number; deferred: number; dead: number; next_at: number | null }>(
+      `SELECT COUNT(CASE WHEN attempts < ? THEN 1 END) AS pending,
+              COUNT(CASE WHEN attempts < ? AND next_retry_at <= ? THEN 1 END) AS ready,
+              COUNT(CASE WHEN attempts < ? AND next_retry_at > ? THEN 1 END) AS deferred,
+              COUNT(CASE WHEN attempts >= ? THEN 1 END) AS dead,
+              MIN(CASE WHEN attempts < ? AND next_retry_at > ? THEN next_retry_at END) AS next_at
+         FROM index_outbox`,
+      MAX_INDEX_ATTEMPTS, MAX_INDEX_ATTEMPTS, now, MAX_INDEX_ATTEMPTS, now,
+      MAX_INDEX_ATTEMPTS, MAX_INDEX_ATTEMPTS, now
+    ).toArray()[0];
+    const active = sql.exec<{ n: number }>('SELECT COUNT(*) AS n FROM heads WHERE deleted = 0').toArray()[0]?.n ?? 0;
+    const nextRetryAt = pauseUntil
+      ? Math.max(pauseUntil, counts.ready > 0 ? 0 : counts.next_at ?? 0)
+      : counts.next_at;
+    return {
+      head_seq: this.headSeq(),
+      source_notes: active,
+      total_pending: counts.pending,
+      ready_pending: pauseUntil ? 0 : counts.ready,
+      deferred_count: counts.deferred,
+      dead_letter_count: counts.dead,
+      quota_pause_until: pauseUntil,
+      next_retry_at: nextRetryAt,
+    };
+  }
+
+  private clearSupersededDeadLetters(path: string) {
+    // A superseded rename may still need to retire its old path.
+    this.sql().exec(
+      'UPDATE index_outbox SET attempts=0, next_retry_at=0, last_error=NULL WHERE attempts>=? AND old_path IS NOT NULL AND (path=? OR old_path=?)',
+      MAX_INDEX_ATTEMPTS, path, path
+    );
+    this.sql().exec('DELETE FROM index_outbox WHERE attempts>=? AND old_path IS NULL AND path=?', MAX_INDEX_ATTEMPTS, path);
+  }
+
+  private pauseIndexing(until: number): number {
+    if (!Number.isFinite(until)) throw new HttpError(400, 'Invalid indexing pause.');
+    const next = Math.max(Number(this.getMeta('index_pause_until') || '0'), Date.now() + 60_000, until);
+    this.setMeta('index_pause_until', String(next));
+    return next;
   }
 
   private pinScope(scope: VaultScope): VaultScope {
@@ -571,11 +641,6 @@ export class VaultCoordinator {
         };
       }
 
-      // Clear any dead-lettered outbox entries for this path now that a new revision exists.
-      sql.exec('DELETE FROM index_outbox WHERE path = ? AND attempts >= ?', input.path, MAX_INDEX_ATTEMPTS);
-      if (input.old_path) {
-        sql.exec('DELETE FROM index_outbox WHERE path = ? AND attempts >= ?', input.old_path, MAX_INDEX_ATTEMPTS);
-      }
 
       if (input.kind === 'rename') {
         const src = this.getHead(input.old_path!, 'note');
@@ -633,11 +698,8 @@ export class VaultCoordinator {
       );
       const seq = sql.exec<{ seq: number }>('SELECT last_insert_rowid() AS seq').toArray()[0].seq;
 
-      // Clear any dead-lettered outbox entries for this path now that a new revision exists.
-      sql.exec('DELETE FROM index_outbox WHERE path = ? AND attempts >= ?', input.path, MAX_INDEX_ATTEMPTS);
-      if (input.old_path) {
-        sql.exec('DELETE FROM index_outbox WHERE path = ? AND attempts >= ?', input.old_path, MAX_INDEX_ATTEMPTS);
-      }
+      this.clearSupersededDeadLetters(input.path);
+      if (input.old_path) this.clearSupersededDeadLetters(input.old_path);
 
       if (input.kind === 'rename') {
         // Tombstone old_path first so case-only rename satisfies the unique index on active path_lower.
@@ -920,6 +982,7 @@ export class VaultCoordinator {
         path,
         head.sha
       );
+      this.clearSupersededDeadLetters(path);
       this.setMeta('head_seq', String(nextSeq));
       return nextSeq;
     });
@@ -1075,6 +1138,8 @@ export class VaultCoordinator {
     this.allowedNote(op.path);
     const head = this.getHead(op.path, 'note');
     const current = head?.sha === op.sha;
+    const queued = this.sql().exec<{ attempts: number }>('SELECT attempts FROM index_outbox WHERE seq = ?', op.seq).toArray()[0];
+
     const rows = this.sql()
       .exec<{ device_id: string; status: string }>('SELECT device_id, status FROM receipts WHERE op_id = ?', opId)
       .toArray();
@@ -1094,6 +1159,7 @@ export class VaultCoordinator {
       at: op.at,
       cloud_committed: true,
       current,
+      index_outbox_state: queued ? (queued.attempts >= MAX_INDEX_ATTEMPTS ? 'dead_lettered' : 'pending') : 'settled',
       delivery: !current ? 'superseded' : conflictDevices.length ? 'conflict' : applied.size ? 'acknowledged' : 'pending',
       applied_devices: [...applied],
       conflict_devices: conflictDevices,
@@ -1281,6 +1347,7 @@ export class VaultCoordinator {
         path,
         sha
       );
+      this.clearSupersededDeadLetters(path);
       this.setMeta('head_seq', String(nextSeq));
       return nextSeq;
     });
@@ -1424,60 +1491,69 @@ export class VaultCoordinator {
       if (url.pathname === '/outbox' && request.method === 'GET') {
         const limit = Math.max(1, Math.min(100, Number(url.searchParams.get('limit') || '16')));
         const now = Date.now();
-        const rows = this.sql()
-          .exec('SELECT * FROM index_outbox WHERE attempts < ? AND next_retry_at <= ? ORDER BY seq ASC LIMIT ?', MAX_INDEX_ATTEMPTS, now, limit)
+        const status = this.indexQueueStatus(now);
+        // Both existing and newly enqueued work are gated by the durable quota pause.
+        const rows = status.quota_pause_until ? [] : this.sql()
+          .exec<Omit<IndexOutboxItem, 'current' | 'retire_old_path'>>('SELECT * FROM index_outbox WHERE attempts < ? AND next_retry_at <= ? ORDER BY seq ASC LIMIT ?', MAX_INDEX_ATTEMPTS, now, limit)
           .toArray();
-        const total = this.sql().exec<{ n: number }>('SELECT COUNT(*) AS n FROM index_outbox WHERE attempts < ?', MAX_INDEX_ATTEMPTS).toArray()[0]?.n ?? 0;
-        const readyPending = this.sql().exec<{ n: number }>('SELECT COUNT(*) AS n FROM index_outbox WHERE attempts < ? AND next_retry_at <= ?', MAX_INDEX_ATTEMPTS, now).toArray()[0]?.n ?? 0;
-        const deferredRow = this.sql().exec<{ n: number; next_at: number | null }>('SELECT COUNT(*) AS n, MIN(next_retry_at) AS next_at FROM index_outbox WHERE attempts < ? AND next_retry_at > ?', MAX_INDEX_ATTEMPTS, now).toArray()[0];
-        const deadLetters = this.sql().exec<{ n: number }>('SELECT COUNT(*) AS n FROM index_outbox WHERE attempts >= ?', MAX_INDEX_ATTEMPTS).toArray()[0]?.n ?? 0;
-        return Response.json({
-          items: rows,
-          total_pending: total,
-          ready_pending: readyPending,
-          deferred_count: deferredRow?.n ?? 0,
-          next_retry_at: deferredRow?.next_at ?? null,
-          dead_letter_count: deadLetters,
-          head_seq: this.headSeq(),
+        const items = rows.map(row => {
+          const head = this.getHead(row.path, row.kind);
+          const oldHead = row.old_path ? this.getHead(row.old_path, row.kind) : null;
+          return {
+            ...row,
+            current: head?.updated_seq === row.seq && head.sha === row.sha && head.deleted === row.deleted,
+            // A later recreation of a rename source must never be retired by an older event.
+            // Retiring a tombstoned source is necessary even when the destination was superseded.
+            retire_old_path: Boolean(row.old_path && (!oldHead || oldHead.deleted)),
+          };
         });
+        return Response.json({ ...status, items });
+      }
+      if (url.pathname === '/outbox/status' && request.method === 'GET') {
+        return Response.json(this.indexQueueStatus());
+      }
+      if (url.pathname === '/outbox/pause' && request.method === 'POST') {
+        const body = (await request.json()) as { defer_until_ms: number };
+        return Response.json({ quota_pause_until: this.pauseIndexing(body.defer_until_ms) });
       }
       if (url.pathname === '/outbox/ack' && request.method === 'POST') {
-        const body = (await request.json()) as { seq: number };
-        this.sql().exec('DELETE FROM index_outbox WHERE seq = ?', body.seq);
+        const body = (await request.json()) as { seq?: number; seqs?: number[] };
+        const seqs = body.seqs ?? [body.seq];
+        if (!seqs.length || seqs.length > 100 || seqs.some(seq => !Number.isSafeInteger(seq) || Number(seq) < 1)) {
+          throw new HttpError(400, 'Invalid outbox acknowledgement.');
+        }
+        // One transaction acknowledges every event whose note AND link work committed.
+        this.sql().exec(`DELETE FROM index_outbox WHERE seq IN (${seqs.map(() => '?').join(',')})`, ...seqs as number[]);
         return Response.json({ acked: true });
       }
       if (url.pathname === '/outbox/fail' && request.method === 'POST') {
         const body = (await request.json()) as { seq: number; error: string; preserve_attempts?: boolean; defer_until_ms?: number };
-        const row = this.sql().exec<{ attempts: number }>('SELECT attempts FROM index_outbox WHERE seq = ?', body.seq).toArray()[0];
-        const prevAttempts = row?.attempts ?? 0;
-        const preserveAttempts = Boolean(body.preserve_attempts);
-        const attempts = preserveAttempts ? prevAttempts : prevAttempts + 1;
-        const deadLettered = !preserveAttempts && attempts >= MAX_INDEX_ATTEMPTS;
-        const backoffMs = Math.min(300_000, Math.pow(2, Math.min(attempts, 6)) * 5_000);
-        const nextRetryAt = preserveAttempts
-          ? Math.max(Date.now() + 60_000, typeof body.defer_until_ms === 'number' && Number.isFinite(body.defer_until_ms) ? body.defer_until_ms : Date.now() + 900_000)
-          : Date.now() + backoffMs;
-        this.sql().exec(
-          'UPDATE index_outbox SET attempts = ?, next_retry_at = ?, last_error = ? WHERE seq = ?',
-          attempts,
-          nextRetryAt,
-          String(body.error || 'Index failed').slice(0, 200),
-          body.seq
-        );
-        return Response.json({ attempts, dead_lettered: deadLettered, deferred: preserveAttempts, next_retry_at: nextRetryAt });
+        return Response.json(this.ctx.storage.transactionSync(() => {
+          const row = this.sql().exec<{ attempts: number }>('SELECT attempts FROM index_outbox WHERE seq = ?', body.seq).toArray()[0];
+          const prevAttempts = row?.attempts ?? 0;
+          const preserveAttempts = Boolean(body.preserve_attempts);
+          const attempts = preserveAttempts ? prevAttempts : prevAttempts + 1;
+          const deadLettered = !preserveAttempts && attempts >= MAX_INDEX_ATTEMPTS;
+          const backoffMs = Math.min(300_000, Math.pow(2, Math.min(attempts, 6)) * 5_000);
+          const nextRetryAt = preserveAttempts
+            ? this.pauseIndexing(typeof body.defer_until_ms === 'number' && Number.isFinite(body.defer_until_ms) ? body.defer_until_ms : Date.now() + 900_000)
+            : Date.now() + backoffMs;
+          this.sql().exec(
+            'UPDATE index_outbox SET attempts = ?, next_retry_at = ?, last_error = ? WHERE seq = ?',
+            attempts, nextRetryAt, String(body.error || 'Index failed').slice(0, 200), body.seq
+          );
+          return { attempts, dead_lettered: deadLettered, deferred: preserveAttempts, next_retry_at: nextRetryAt };
+        }));
       }
       if (url.pathname === '/maintenance' && request.method === 'POST') {
         const body = (await request.json().catch(() => ({}))) as { force?: boolean; now_ms?: number; retain_backups?: number };
         return Response.json(await this.runMaintenance(scope, Boolean(body.force), body.now_ms, body.retain_backups));
       }
       if (url.pathname === '/stats' && request.method === 'GET') {
-        const now = Date.now();
+        const queue = this.indexQueueStatus();
         const activeNotes = this.sql().exec<{ n: number }>(`SELECT COUNT(*) AS n FROM heads WHERE kind = 'note' AND deleted = 0`).toArray()[0]?.n ?? 0;
         const journalCount = this.sql().exec<{ n: number }>('SELECT COUNT(*) AS n FROM journal').toArray()[0]?.n ?? 0;
         const operationsCount = this.sql().exec<{ n: number }>('SELECT COUNT(*) AS n FROM operations').toArray()[0]?.n ?? 0;
-        const outboxCount = this.sql().exec<{ n: number }>('SELECT COUNT(*) AS n FROM index_outbox WHERE attempts < ?', MAX_INDEX_ATTEMPTS).toArray()[0]?.n ?? 0;
-        const deferredRow = this.sql().exec<{ n: number; next_at: number | null }>('SELECT COUNT(*) AS n, MIN(next_retry_at) AS next_at FROM index_outbox WHERE attempts < ? AND next_retry_at > ?', MAX_INDEX_ATTEMPTS, now).toArray()[0];
-        const deadLetters = this.sql().exec<{ n: number }>('SELECT COUNT(*) AS n FROM index_outbox WHERE attempts >= ?', MAX_INDEX_ATTEMPTS).toArray()[0]?.n ?? 0;
         return Response.json({
           scope,
           head_seq: this.headSeq(),
@@ -1485,10 +1561,11 @@ export class VaultCoordinator {
           active_notes: activeNotes,
           journal_entries: journalCount,
           operations_count: operationsCount,
-          outbox_pending: outboxCount,
-          outbox_deferred: deferredRow?.n ?? 0,
-          next_retry_at: deferredRow?.next_at ?? null,
-          dead_letter_count: deadLetters,
+          outbox_pending: queue.total_pending,
+          outbox_deferred: queue.deferred_count,
+          quota_pause_until: queue.quota_pause_until,
+          next_retry_at: queue.next_retry_at,
+          dead_letter_count: queue.dead_letter_count,
           backup_retention_count: MAX_RETAINED_BACKUPS,
           last_backup_at: this.getMeta('last_backup_at'),
           last_backup_seq: Number(this.getMeta('last_backup_seq') || '0'),
