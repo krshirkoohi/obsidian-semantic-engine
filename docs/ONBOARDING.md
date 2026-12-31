@@ -10,6 +10,7 @@ This guide walks a non-developer owner from a fresh Cloudflare account to their 
 4. If Cloudflare asks for Vectorize settings, enter **Dimensions: 384** and **Metric: cosine**. These must match the embedding model. The deploy script also checks or creates the index with those exact values.
 5. If Cloudflare shows secret fields:
    - `OWNER_PASSWORD` and `SYNC_TOKEN`: for the one-click R2 path, leave the generated or masked values alone unless you are deliberately setting your own random secrets of at least 32 characters. Placeholder values fail closed, and `/setup` seals real credentials in your own Cloudflare KV.
+   - `SETUP_CLAIM_TOKEN`: the one-time setup claim code that proves you own this deployment. Either type your own random value of at least 32 characters (save it; you enter it on `/setup`), or leave the placeholder: the deploy step then generates a code, stores it as this Worker's secret and prints it in the build log as `Setup claim code (...): <code>`. Without a real claim code nobody, including you, can seal the vault, so a stranger who finds the URL first cannot take it over.
    - `GITHUB_TOKEN`: not needed for the recommended R2 path. Only set it for the legacy private GitHub backend, using a fine-grained token limited to that private notes repository.
 6. Click **Create and Deploy**. Cloudflare automatically creates your private Worker, R2 bucket, D1 database, KV namespace and Vectorize index, runs the database schema migrations, and starts your server.
 
@@ -17,7 +18,7 @@ This guide walks a non-developer owner from a fresh Cloudflare account to their 
 
 Open your newly deployed URL (`https://<your-name>.<your-subdomain>.workers.dev`). It automatically opens **`/setup`**:
 
-1. **Step 1 — Seal your private vault:** Confirm the vault name, use **Show password** only when you are ready to save the generated 32+ character Owner Password in your password manager, then click **Seal & Activate Private Vault**. Your credentials stay solely in your own Cloudflare account.
+1. **Step 1 — Seal your private vault:** Enter the setup claim code (the `SETUP_CLAIM_TOKEN` you set, or the code from the deploy log: open your Worker in the Cloudflare dashboard → *Deployments* / *Builds* → latest build log). If the page says **Setup is locked**, add a `SETUP_CLAIM_TOKEN` secret under the Worker's *Settings → Variables and Secrets* (32+ random characters) and reload. Confirm the vault name, use **Show password** only when you are ready to save the generated 32+ character Owner Password in your password manager, then click **Seal & Activate Private Vault**. Your credentials stay solely in your own Cloudflare account.
 2. **Step 2 — Pair Obsidian (Desktop & iPhone):**
    - Install the Obsidian Semantic Engine plugin from GitHub Releases (or BRAT).
    - On Mac/Windows, click **Open in Obsidian** and approve the pairing prompt.

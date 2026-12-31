@@ -2,7 +2,7 @@
 
 ## Current verification approach
 
-Automated tests run the production Worker in Cloudflare's local runtime through Miniflare, with real local D1, KV, R2 and Durable Objects. GitHub, Workers AI and Vectorize use controlled fixtures where noted. Coverage includes OAuth and MCP, delta sync, offline queueing, conflicts, attachment byte equality and metadata-only search, setup sealing, Apple Notes import, binary import rejection, placeholder-secret rejection, update checksum and rollback behaviour, Support Mode privacy, and fresh one-click onboarding with both MirrorCoordinator and VaultCoordinator bound.
+Automated tests run the production Worker in Cloudflare's local runtime through Miniflare, with real local D1, KV, R2 and Durable Objects. GitHub, Workers AI and Vectorize use controlled fixtures where noted. Coverage includes OAuth and MCP, delta sync, offline queueing, conflicts, attachment byte equality and metadata-only search, setup sealing (claim code required, single atomic winner), Apple Notes import, binary import rejection, placeholder-secret rejection, update checksum and rollback behaviour, Support Mode privacy, and fresh one-click onboarding with both MirrorCoordinator and VaultCoordinator bound.
 
 Automated tests do not replace physical Mac and iPhone acceptance, a fresh Cloudflare account deploy, or a live usage and billing audit. Record those separately with dates, versions and exact errors.
 

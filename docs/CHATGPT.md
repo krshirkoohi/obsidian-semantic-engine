@@ -38,8 +38,8 @@ Read-only connections expose the first six tools. Write-authorised R2 connection
 | `append_note` | Append exact text to an existing R2 note with expected revision and `operation_id`. |
 | `delete_note` | Delete the expected revision, if write access was granted. |
 | `restore_revision` | Restore a committed historical R2 revision as a fresh revision. |
-| `list_note_revisions` | List recent committed R2 revision metadata for a note. |
-| `get_note_revision` | Read content of a specific committed R2 historical revision. |
+| `list_note_revisions` | List recent committed R2 revision metadata for a note, following renames (each version has the `path` it lived at). |
+| `get_note_revision` | Read content of a specific committed R2 historical revision, including ones from before a rename (`revision_path`). |
 | `get_write_status` | Check cloud commit, indexing state and device delivery receipts for an `operation_id`. |
 
 ## Suggested instructions

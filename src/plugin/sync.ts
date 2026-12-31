@@ -440,9 +440,18 @@ export async function syncVaultDelta(
   if (state.cursor === undefined) {
     await runSnapshotRecovery();
   }
+  let recoveredBehindHead = false;
   while (true) {
     const page = await remote.delta(state.cursor ?? 0, maxDeltaLimit);
     if (page.expired) {
+      await runSnapshotRecovery();
+      continue;
+    }
+    if (!recoveredBehindHead && typeof page.head_seq === 'number' && page.head_seq < (state.cursor ?? 0)) {
+      // The server's head is behind this device's cursor: its state was rebuilt
+      // from an older backup. Events after the cursor would be skipped, so re-read
+      // a full snapshot instead (once per cycle).
+      recoveredBehindHead = true;
       await runSnapshotRecovery();
       continue;
     }

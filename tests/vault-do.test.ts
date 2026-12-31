@@ -197,7 +197,11 @@ describe('Phase 1: VaultCoordinator SQLite DO durability, journal, recovery and 
       const res = await rebuilt.call('/rebuild-snapshot', 'POST', { key: exported.data.key });
       expect(res.status).toBe(200);
       expect(res.data.rebuilt).toBe(true);
-      expect(res.data.head_seq).toBe(3);
+      // The restored state is the snapshot's (seq 3); the head moves one past it so
+      // every device cursor is expired and re-reads a snapshot.
+      expect(res.data.snapshot_head_seq).toBe(3);
+      expect(res.data.head_seq).toBe(4);
+      expect(res.data.min_retained_seq).toBe(4);
 
       expect((await rebuilt.call('/read?path=Important.md')).data.content).toBe('Sensitive durable record.');
       expect((await rebuilt.call('/read?path=Temp.md')).status).toBe(404);
