@@ -2,9 +2,9 @@ export const UPSTREAM_REPO = 'krshirkoohi/obsidian-semantic-engine';
 export const DEFAULT_UPDATE_CHANNEL = 'stable' as const;
 
 export const EMBEDDED_CHANGELOG = [
-  '- Sync robustness & Free-tier hardening: concurrent edits are never skipped, push batches are sized by bytes, quota/outage errors defer without dead-lettering, and D1 writes stay inside Free-tier daily budgets.',
-  '- History & recovery: revision history and restore work across note renames, stale index retries cannot overwrite newer edits, and backup rebuilds verify R2 objects in pages with automatic device recovery.',
-  '- Security & setup: unsealed one-click deploys require SETUP_CLAIM_TOKEN with atomic Durable Object sealing, plus one-click OAuth revocation in /setup and indexed link lookups (D1 migration 0003).',
+  '- Durable Object backups & installer: npm run backup auto-discovers VaultCoordinator snapshots and refuses stale legacy manifests; /setup/trigger-update exports a DO snapshot before rebuild; desktop wizard sets VAULT_ENGINE=do.',
+  '- Plugin reliability: folder renames, chained renames, and Cmd+N create-then-rename sync immediately with history; exact UTF-8 256 KiB preflight checks; "Keep this device" conflict resolution uploads immediately under delta sync.',
+  '- Attachment & search precision: VaultCoordinator rejects case-colliding attachments with 409, MCP fetch supports attachment hits, search path_prefix uses exact index bounds, Markdown parser handles BOMs/nested fences/ISO dates, and npm audit is clean (0 vulnerabilities).',
 ].join('\n');
 
 const PLACEHOLDER_PATTERNS = [

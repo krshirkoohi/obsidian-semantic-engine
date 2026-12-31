@@ -2,7 +2,7 @@
 
 Plain-English summary of each release.
 
-## Unreleased
+## 0.4.4
 
 - **Durable Object backup & Guided Installer alignment:** `npm run backup` now auto-discovers `VaultCoordinator` snapshots (via `POST /api/backup/snapshot` or R2 snapshot listing) and refuses to silently export a stale pre-0.4 `vault/manifest.json` on Durable Object deployments; `/setup/trigger-update` exports a checksummed DO snapshot before invoking Cloudflare Deploy Hooks; and the desktop Guided Installer (`src/installer/core.ts`) now sets `VAULT_ENGINE=do` so new local wizard deployments use `VaultCoordinator` delta sync.
 - **Plugin folder, chained & unsynced rename tracking + conflict resolution:** Extracted `recordLocalRename` and `recordLocalDelete` so folder renames, chained offline renames (`A -> B -> C` and `A -> B -> A`), and newly created notes renamed before first sync (`Untitled.md -> Ideas.md`) sync immediately with rename history preserved; switched delta preflight size checks to exact UTF-8 bytes; and marked resolved `"Keep this device"` conflicts dirty so delta sync uploads them immediately.
