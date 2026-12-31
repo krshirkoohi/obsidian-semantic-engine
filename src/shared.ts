@@ -1,4 +1,4 @@
-export const APP_VERSION = '0.4.2';
+export const APP_VERSION = '0.4.3';
 export const MAX_NOTE_BYTES = 256 * 1024;
 export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 // Delta push batches are sized by their serialized JSON, not just by operation count,

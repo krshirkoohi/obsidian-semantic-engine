@@ -1,6 +1,6 @@
 # Obsidian Semantic Engine
 
-**Version 0.4.2:** a self-hosted, single-owner knowledge base for Obsidian and MCP-compatible AI clients. The recommended Cloudflare R2 deployment uses cursor delta sync, tracked AI writes, device receipts, attachment sync and revision recovery. The original private GitHub backend remains available for existing deployments.
+**Version 0.4.3:** a self-hosted, single-owner knowledge base for Obsidian and MCP-compatible AI clients. The recommended Cloudflare R2 deployment uses cursor delta sync, tracked AI writes, device receipts, attachment sync and revision recovery. The original private GitHub backend remains available for existing deployments.
 
 Search your Obsidian notes by meaning from ChatGPT, Claude, Codex and other compatible clients. Follow note links and read current revisions. Keep Markdown in private cloud storage with a derived search index on your Cloudflare account.
 

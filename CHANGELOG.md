@@ -2,8 +2,9 @@
 
 Plain-English summary of each release.
 
-## Unreleased
+## 0.4.3
 
+- **Free-tier write budgets, backup retention & security hardening:** Added an 80k D1 daily write budget, `sha`-based skipping of unchanged revisions, quiet zero-write idle runs, bounded Durable Object journal compaction (5k rows/run), automatic 14-snapshot R2 backup pruning, deep-subheading chunk coalescing to reduce Vectorize usage, one-click OAuth connection revocation in `/setup`, and zero `npm audit` vulnerabilities.
 - **Delivery receipts no longer sweep the whole vault:** With delta sync on, the plugin skips the per-operation receipt sweep, since the device cursor already proves delivery; operation status now counts a device whose cursor has passed the operation as delivered (`cursor_devices`). Without delta sync, the queue is read by `(seq, op_id)` from a per-device last-receipt mark instead of `OFFSET` (`/api/deliveries?after_seq=&after_id=`; older servers still get offset paging). The vault coordinator adds an `operations(seq, op_id)` index through a versioned, additive Durable Object schema migration (`schema_version` 2 in `/stats`), and daily maintenance prunes receipts for superseded operations.
 - **Concurrent edits from other devices are no longer skipped:** After a push the cursor stays where the last pull left it instead of jumping to the device's own sequence number, so edits another device committed during the push are pulled on the next sync. Replayed own events are no-ops.
 - **Push batches sized by bytes:** The plugin builds push batches of up to about 450 KB of serialized JSON (and at most 20 operations); a larger note is sent alone. The server's push body cap now admits a single maximum-size note in the worst JSON-escaping case and advertises `max_push_bytes`. A `413` is a per-note error (the note stays queued locally) instead of an endless retry, notes over 256 KB are flagged before upload, and the status line says "too large to sync" or "Server busy" instead of "Waiting for connection".

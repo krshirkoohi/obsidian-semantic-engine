@@ -2,9 +2,9 @@ export const UPSTREAM_REPO = 'krshirkoohi/obsidian-semantic-engine';
 export const DEFAULT_UPDATE_CHANNEL = 'stable' as const;
 
 export const EMBEDDED_CHANGELOG = [
-  '- Safer setup import: only Markdown, plain text and HTML note exports are accepted; PDFs and other binary files are rejected instead of indexed as raw text.',
-  '- Clearer first-run setup: masked Owner Password by default, configured vault name carried through, and current engine and attachment diagnostics.',
-  '- Handover documentation refresh for delta sync, attachment sync, current limits, Vectorize 384/cosine and deploy secret fields.',
+  '- Sync robustness & Free-tier hardening: concurrent edits are never skipped, push batches are sized by bytes, quota/outage errors defer without dead-lettering, and D1 writes stay inside Free-tier daily budgets.',
+  '- History & recovery: revision history and restore work across note renames, stale index retries cannot overwrite newer edits, and backup rebuilds verify R2 objects in pages with automatic device recovery.',
+  '- Security & setup: unsealed one-click deploys require SETUP_CLAIM_TOKEN with atomic Durable Object sealing, plus one-click OAuth revocation in /setup and indexed link lookups (D1 migration 0003).',
 ].join('\n');
 
 const PLACEHOLDER_PATTERNS = [
