@@ -1,6 +1,6 @@
 import { OAuthProvider } from '@cloudflare/workers-oauth-provider';
 import { z } from 'zod';
-import { APP_VERSION, attachmentPath, endpoint, HttpError, MAX_ATTACHMENT_BYTES, MAX_NOTE_BYTES } from '../shared';
+import { APP_VERSION, attachmentPath, endpoint, HttpError, MAX_ATTACHMENT_BYTES, MAX_NOTE_BYTES, MAX_PUSH_BODY_BYTES } from '../shared';
 import { assertNotRateLimited, authorise, rateLimit, secretMatches } from './auth';
 import { R2Vault } from './r2';
 import { DurableVaultClient, FREE_TIER_SYNC_LIMITS, isTrackedR2Vault } from './vault-client';
@@ -114,7 +114,9 @@ async function routes(request: Request, env: Env, ctx: ExecutionContext): Promis
     const vault=openVault(env);
     if (!isTrackedR2Vault(vault)) throw new HttpError(400,'Delivery receipts require R2.');
     const offset=z.coerce.number().int().min(0).parse(url.searchParams.get('offset') || 0);
-    return Response.json(await vault.deliveryQueue(offset));
+    const afterSeq=url.searchParams.get('after_seq');
+    const after=afterSeq!==null?{seq:z.coerce.number().int().min(0).parse(afterSeq),id:z.string().max(100).parse(url.searchParams.get('after_id') || '')}:undefined;
+    return Response.json(await vault.deliveryQueue(offset,50,after));
   }
   if (path === '/api/ack' && request.method === 'POST') {
     const vault=openVault(env);
@@ -136,7 +138,14 @@ async function routes(request: Request, env: Env, ctx: ExecutionContext): Promis
     requestSync(env,ctx); return Response.json(result);
   }
   if (path === '/api/search' && request.method === 'POST') return Response.json(await searchNotes(env,searchSchema.parse(await request.json())));
-  if (path === '/api/status' && request.method === 'GET') return Response.json(await mirrorStatus(env));
+  if (path === '/api/status' && request.method === 'GET') return Response.json(await mirrorStatus(env, { live: true }));
+  if (path === '/api/index/retry' && request.method === 'POST') {
+    // Re-queue notes that exhausted their indexing attempts (dead letters).
+    const vault = openVault(env);
+    const result = vault instanceof DurableVaultClient ? await vault.retryDeadLetters() : { retried: 0 };
+    requestSync(env, ctx);
+    return Response.json({ ...result, queued: true }, { status: 202 });
+  }
   if (path === '/api/sync' && request.method === 'POST') { requestSync(env,ctx); return Response.json({queued:true},{status:202}); }
   return new Response('Not found',{status:404});
 }
@@ -177,7 +186,13 @@ export default {
         if (request.headers.has('Origin') && request.headers.get('Origin') !== origin && request.headers.get('Origin') !== 'https://chatgpt.com') throw new HttpError(403, 'Origin is not allowed.');
         // Read with an explicit limit, including requests that omit Content-Length.
         if (request.body) {
-          const maxBody = url.pathname === '/api/attachment' && request.method === 'PUT' ? MAX_ATTACHMENT_BYTES : MAX_NOTE_BYTES * 2 + 8192;
+          // Push batches are built client-side to ~450 KB (PUSH_BATCH_TARGET_BYTES); the cap
+          // admits that plus one maximum-size note sent alone in the worst JSON escaping case.
+          const maxBody = url.pathname === '/api/attachment' && request.method === 'PUT'
+            ? MAX_ATTACHMENT_BYTES
+            : url.pathname === '/api/sync/push' && request.method === 'POST'
+              ? MAX_PUSH_BODY_BYTES
+              : MAX_NOTE_BYTES * 2 + 8192;
           const reader = request.body.getReader(); const parts: Uint8Array[] = []; let size = 0;
           while (true) { const { done, value } = await reader.read(); if (done) break; size += value.length; if (size > maxBody) { await reader.cancel(); throw new HttpError(413, 'Request is too large.'); } parts.push(value); }
           const body = new Uint8Array(size); let pos = 0; for (const part of parts) { body.set(part, pos); pos += part.length; }

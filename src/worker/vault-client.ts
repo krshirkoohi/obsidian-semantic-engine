@@ -1,13 +1,22 @@
-import { attachmentPath, HttpError, included, includedAttachment, notePath, type RemoteAttachment, type RemoteNote } from '../shared';
+import { attachmentPath, HttpError, included, includedAttachment, notePath, PUSH_BATCH_TARGET_BYTES, type RemoteAttachment, type RemoteNote } from '../shared';
 import type { Env } from './types';
 import type { Delivery, OperationInput } from './r2';
 import { DEFAULT_VAULT_SCOPE, r2RevisionKey, validateScope, vaultDoName, type JournalEvent, type VaultMutationInput, type VaultScope } from './vault-do';
 
 export const FREE_TIER_SYNC_LIMITS = {
   max_push_batch: 20,
+  max_push_bytes: PUSH_BATCH_TARGET_BYTES,
   max_delta_limit: 250,
   max_snapshot_limit: 500,
 } as const;
+
+export type DeliveryQueuePage = {
+  deliveries: (Delivery & { seq?: number })[];
+  next_offset: number | null;
+  next_after_seq?: number;
+  next_after_id?: string;
+  has_more?: boolean;
+};
 
 export interface TrackedR2Vault {
   readonly excluded: string[];
@@ -18,7 +27,7 @@ export interface TrackedR2Vault {
   write(path: string, content: string, expectedSha: string | null): Promise<{ path: string; sha: string; commit: string }>;
   remove(path: string, expectedSha: string): Promise<{ path: string; deleted: true; commit: string }>;
   operate(input: OperationInput): Promise<Record<string, unknown>>;
-  deliveryQueue(offset?: number, limit?: number): Promise<{ deliveries: Delivery[]; next_offset: number | null }>;
+  deliveryQueue(offset?: number, limit?: number, after?: { seq: number; id: string }): Promise<DeliveryQueuePage>;
   acknowledge(id: string, device: string, sha: string, status: 'applied' | 'conflict'): Promise<{ acknowledged: true }>;
   operationStatus(id: string): Promise<{
     id: string;
@@ -148,8 +157,11 @@ export class DurableVaultClient implements TrackedR2Vault {
     } satisfies VaultMutationInput);
   }
 
-  async deliveryQueue(offset = 0, limit = 50) {
-    return this.json<{ deliveries: Delivery[]; next_offset: number | null }>(`/deliveries?offset=${offset}&limit=${limit}`);
+  async deliveryQueue(offset = 0, limit = 50, after?: { seq: number; id: string }) {
+    const q = after
+      ? `after_seq=${after.seq}&after_id=${encodeURIComponent(after.id)}&limit=${limit}`
+      : `offset=${offset}&limit=${limit}`;
+    return this.json<DeliveryQueuePage>(`/deliveries?${q}`);
   }
 
   async acknowledge(id: string, device: string, sha: string, status: 'applied' | 'conflict') {
@@ -278,6 +290,11 @@ export class DurableVaultClient implements TrackedR2Vault {
       ...(options?.preserve_attempts ? { preserve_attempts: true } : {}),
       ...(options?.defer_until_ms !== undefined ? { defer_until_ms: options.defer_until_ms } : {}),
     });
+  }
+
+  /** Re-queue dead-lettered items with a fresh attempt budget and release quota deferrals. */
+  async retryDeadLetters() {
+    return this.json<{ retried: number }>('/outbox/retry-dead', 'POST', {});
   }
 
   async runMaintenance(force = false, nowMs?: number, retainBackups?: number) {

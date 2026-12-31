@@ -1,4 +1,4 @@
-import { CONFLICT_FOLDER, digest, HttpError, included, type BaseNote, type NoteContent, type RemoteNote } from '../shared';
+import { CONFLICT_FOLDER, digest, HttpError, included, MAX_NOTE_BYTES, PUSH_BATCH_TARGET_BYTES, type BaseNote, type NoteContent, type RemoteNote } from '../shared';
 export interface LocalVault {
   paths(): Promise<string[]>;
   read(path: string): Promise<string | null>;
@@ -154,6 +154,76 @@ export async function deliveryReceipt(local:LocalVault,state:SyncState,item:Deli
   return text!==null&&base?.sha===item.sha&&base.hash===await digest(text)?'applied':null;
 }
 
+export type DeliveryItem = Delivery & { seq?: number };
+export interface DeliveryPage {
+  deliveries?: DeliveryItem[];
+  next_offset?: number | null;
+  /** Present when the server pages by seq: the position of the last row it scanned. */
+  next_after_seq?: number | null;
+  next_after_id?: string | null;
+  has_more?: boolean;
+}
+export interface ReceiptMark { seq: number; id: string }
+export type DeliveryQuery = { offset: number } | { after: ReceiptMark };
+
+/**
+ * Walks the delivery queue and posts receipts for verified local copies.
+ * Servers that page by seq are read from the device's last-receipt mark, so a
+ * routine sweep reads only operations committed since everything before them was
+ * resolved; the mark never passes an operation still awaiting a receipt. Older
+ * servers that only know OFFSET paging are swept from the start, as before.
+ */
+export async function sweepDeliveries(args: {
+  fetchPage: (q: DeliveryQuery) => Promise<DeliveryPage>;
+  ack: (item: DeliveryItem, status: 'applied' | 'conflict') => Promise<void>;
+  local: LocalVault;
+  state: SyncState;
+  sent: Record<string, string>;
+  mark: ReceiptMark | null;
+  maxPages?: number;
+}): Promise<{ ackFailures: number; sent: Record<string, string>; mark: ReceiptMark | null; seqPaging: boolean; scanned: number }> {
+  const { local, state } = args;
+  const sent = { ...args.sent };
+  const seen = new Set<string>();
+  let ackFailures = 0, scanned = 0, blocked = false, seqPaging = false, complete = false;
+  let mark = args.mark;
+  let query: DeliveryQuery = { after: mark ?? { seq: 0, id: '' } };
+  for (let pages = 0; pages < (args.maxPages ?? 10_000); pages++) {
+    const page = await args.fetchPage(query);
+    if (!Array.isArray(page.deliveries)) throw new HttpError(502, 'Unexpected delivery queue response.');
+    const paged = 'next_after_seq' in page && 'has_more' in page;
+    if (pages === 0) seqPaging = paged;
+    // An older server ignores after_seq and answers with OFFSET paging from the start.
+    for (const item of page.deliveries) {
+      scanned++;
+      seen.add(item.id);
+      let resolved = sent[item.id] === 'applied';
+      if (!resolved) {
+        const status = await deliveryReceipt(local, state, item);
+        if (status && sent[item.id] === status) resolved = true;
+        else if (status) {
+          try { await args.ack(item, status); sent[item.id] = status; resolved = true; }
+          catch { ackFailures++; }
+        }
+      }
+      if (!resolved) blocked = true;
+      if (seqPaging && !blocked && typeof item.seq === 'number') mark = { seq: item.seq, id: item.id };
+    }
+    if (seqPaging) {
+      // Rows the server filtered out (excluded paths) still count as scanned.
+      if (!blocked && typeof page.next_after_seq === 'number' && page.next_after_id != null) mark = { seq: page.next_after_seq, id: page.next_after_id };
+      if (!page.has_more || page.next_after_seq == null) { complete = true; break; }
+      query = { after: { seq: page.next_after_seq, id: page.next_after_id ?? '' } };
+    } else {
+      if (page.next_offset == null) { complete = true; break; }
+      query = { offset: page.next_offset };
+    }
+  }
+  // Keep the local cache bounded: only operations still in the scanned window matter.
+  if (complete) for (const id of Object.keys(sent)) if (!seen.has(id)) delete sent[id];
+  return { ackFailures, sent, mark: seqPaging ? mark : null, seqPaging, scanned };
+}
+
 export function conflictSourcePath(path: string): string | null {
   const prefix = CONFLICT_FOLDER + '/';
   if (!path.startsWith(prefix)) return null;
@@ -214,6 +284,30 @@ export interface DeltaRemoteVault {
 }
 
 const FULL_RECONCILE_INTERVAL_MS = 60 * 60 * 1000;
+export const TOO_LARGE_MESSAGE = 'This note is too large to sync (over 256 KB). It stays on this device; shorten or split it to sync.';
+
+type PendingPush = { op: DeltaPushOp; hash?: string };
+const pushEncoder = new TextEncoder();
+export function serializedOpBytes(op: DeltaPushOp): number {
+  return pushEncoder.encode(JSON.stringify(op)).length;
+}
+/** Greedy batching by count and serialized size; an operation over the byte target is sent alone. */
+export function buildPushBatches<T extends PendingPush>(ops: T[], maxCount: number, maxBytes: number): T[][] {
+  const envelope = 32; // {"operations":[ ... ]} plus separators
+  const batches: T[][] = [];
+  let current: T[] = [], bytes = envelope;
+  for (const item of ops) {
+    const size = serializedOpBytes(item.op) + 1;
+    if (current.length && (current.length >= maxCount || bytes + size > maxBytes)) {
+      batches.push(current);
+      current = []; bytes = envelope;
+    }
+    current.push(item);
+    bytes += size;
+  }
+  if (current.length) batches.push(current);
+  return batches;
+}
 
 /**
  * Bounded, cursor-based delta sync for large vaults (respects Cloudflare Free Tier batch limits).
@@ -227,17 +321,23 @@ export async function syncVaultDelta(
   checkpoint: () => Promise<void>,
   deviceId: string,
   excluded: string[] = [],
-  opts: { maxPushBatch?: number; maxDeltaLimit?: number; maxSnapshotLimit?: number; forceReconcile?: boolean } = {}
+  opts: { maxPushBatch?: number; maxPushBytes?: number; maxDeltaLimit?: number; maxSnapshotLimit?: number; forceReconcile?: boolean } = {}
 ) {
   const maxPushBatch = Math.max(1, Math.min(20, opts.maxPushBatch ?? 20));
+  const maxPushBytes = Math.max(16 * 1024, Math.min(PUSH_BATCH_TARGET_BYTES, opts.maxPushBytes ?? PUSH_BATCH_TARGET_BYTES));
   const maxDeltaLimit = Math.max(1, Math.min(250, opts.maxDeltaLimit ?? 100));
   const maxSnapshotLimit = Math.max(1, Math.min(500, opts.maxSnapshotLimit ?? 200));
 
   state.dirty ??= [];
   state.pendingRenames ??= {};
 
-  let pulled = 0, pushed = 0, deleted = 0;
-  const failures: string[] = [], transient: string[] = [];
+  let pulled = 0, pushed = 0, deleted = 0, serverBusy = false;
+  const failures: string[] = [], transient: string[] = [], tooLarge: string[] = [];
+  const markTooLarge = (path: string) => {
+    failures.push(path);
+    tooLarge.push(path);
+    state.conflicts[path] = TOO_LARGE_MESSAGE;
+  };
 
   const applyRemotePresent = async (path: string, remoteSha: string) => {
     if (!included(path, excluded)) return;
@@ -398,8 +498,8 @@ export async function syncVaultDelta(
     await checkpoint();
   }
 
-  // Step 3: Push local dirty/rename/delete queue in Free-Tier batches (<= 20 ops per request).
-  const pendingOps: { op: DeltaPushOp; hash?: string }[] = [];
+  // Step 3: Push local dirty/rename/delete queue in Free-Tier batches (<= 20 ops and ~450 KB per request).
+  const pendingOps: PendingPush[] = [];
   const handledPaths = new Set<string>();
 
   for (const [newPath, oldPath] of Object.entries(state.pendingRenames)) {
@@ -410,6 +510,7 @@ export async function syncVaultDelta(
     const text = await local.read(newPath);
     const oldBase = state.files[oldPath];
     if (text !== null && oldBase && (await local.read(oldPath)) === null) {
+      if (text.length > MAX_NOTE_BYTES) { markTooLarge(newPath); handledPaths.add(newPath); handledPaths.add(oldPath); continue; }
       const hash = await digest(text);
       const opId = `ren-${(await digest(`${deviceId}:${oldPath}:${newPath}:${oldBase.sha}:${hash}`)).slice(0, 32)}`;
       pendingOps.push({
@@ -436,6 +537,7 @@ export async function syncVaultDelta(
       state.dirty = state.dirty.filter(p => p !== path);
       continue;
     }
+    if (text.length > MAX_NOTE_BYTES) { markTooLarge(path); handledPaths.add(path); continue; }
     const expected = base ? base.sha : null;
     const opId = `put-${(await digest(`${deviceId}:${path}:${expected || 'new'}:${hash}`)).slice(0, 32)}`;
     pendingOps.push({
@@ -462,16 +564,36 @@ export async function syncVaultDelta(
     });
   }
 
-  for (let i = 0; i < pendingOps.length; i += maxPushBatch) {
-    const slice = pendingOps.slice(i, i + maxPushBatch);
+  // Batches are bounded by both operation count and serialized size (~450 KB), so a
+  // handful of large notes can never exceed the server body cap. An operation larger
+  // than the target travels alone.
+  const batches = buildPushBatches(pendingOps, maxPushBatch, maxPushBytes);
+  let stopRemaining = false;
+  while (batches.length) {
+    const slice = batches.shift()!;
+    if (stopRemaining) { for (const rem of slice) transient.push(rem.op.path); continue; }
     let res: { head_seq: number; results: DeltaPushResult[] };
     try {
       res = await remote.push(slice.map(s => s.op));
-    } catch {
+    } catch (e) {
+      if (e instanceof HttpError && e.status === 413) {
+        // Request too large is a property of the payload, not the connection: retrying
+        // the same body can never succeed. Split a multi-note batch; a lone note is a
+        // per-note error that stays queued locally until it shrinks.
+        if (slice.length > 1) {
+          batches.unshift(...slice.map(s => [s]));
+        } else {
+          markTooLarge(slice[0].op.path);
+          await checkpoint();
+        }
+        continue;
+      }
       // Back off immediately on transient/429 network errors instead of hammering Cloudflare.
-      for (const rem of pendingOps.slice(i)) transient.push(rem.op.path);
+      if (e instanceof HttpError && (e.status === 429 || e.status >= 500)) serverBusy = true;
+      for (const rem of slice) transient.push(rem.op.path);
+      stopRemaining = true;
       await checkpoint();
-      break;
+      continue;
     }
     let hitRateLimit = false;
     for (let j = 0; j < slice.length; j++) {
@@ -499,25 +621,26 @@ export async function syncVaultDelta(
           state.dirty = state.dirty.filter(p => p !== op.path);
           pushed++;
         }
-        if (item.seq && item.seq > (state.cursor ?? 0)) state.cursor = item.seq;
+        // Do not advance state.cursor to item.seq: other devices may have committed
+        // events between our last pull and this push. The next pull replays our own
+        // events too, which applyRemotePresent/applyRemoteDeleted treat as no-ops.
+      } else if (item.status === 413) {
+        markTooLarge(op.path);
       } else if (item.status >= 400 && item.status < 500 && item.status !== 408 && item.status !== 429) {
         failures.push(op.path);
         state.conflicts[op.path] = item.error || 'Sync conflict; local changes kept safely.';
       } else {
         transient.push(op.path);
-        if (item.status === 429 || item.status >= 500) hitRateLimit = true;
+        if (item.status === 429 || item.status >= 500) { hitRateLimit = true; serverBusy = true; }
       }
     }
     await checkpoint();
-    if (hitRateLimit) {
-      for (const rem of pendingOps.slice(i + maxPushBatch)) transient.push(rem.op.path);
-      break;
-    }
+    if (hitRateLimit) stopRemaining = true;
   }
 
   if (state.cursor !== undefined) {
     try { await remote.setCursor(deviceId, state.cursor); } catch {}
   }
 
-  return { pulled, pushed, deleted, conflicts: [...new Set(failures)], transient: [...new Set(transient)], cursor: state.cursor ?? 0 };
+  return { pulled, pushed, deleted, conflicts: [...new Set(failures)], transient: [...new Set(transient)], tooLarge: [...new Set(tooLarge)], serverBusy, cursor: state.cursor ?? 0 };
 }
