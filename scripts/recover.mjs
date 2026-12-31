@@ -7,10 +7,11 @@ async function api(route,method='GET',body){
   if(!response.ok)throw new Error(`Vault request failed (${response.status}). No restore confirmed.`);
   return response.json();
 }
-const history=await api('/api/history?path='+encodeURIComponent(path));
+const limit=revision?100:20;
+const history=await api(`/api/history?path=${encodeURIComponent(path)}&limit=${limit}`);
 if(!revision){
   for(const version of history.versions)console.log(version.sha,version.at,version.deleted?'deleted':'\n'+version.content);
-  if(history.truncated)console.log('Showing newest 10 revisions. Older revision objects remain in R2.');
+  if(history.truncated)console.log('Showing newest 20 revisions. Pass a revision SHA to search up to 100 revisions.');
 }else{
   const selected=history.versions.find(v=>v.sha===revision&&!v.deleted);
   if(!selected)throw new Error('Choose a non-deleted revision from the history list.');

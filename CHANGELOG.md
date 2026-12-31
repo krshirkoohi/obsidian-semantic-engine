@@ -2,6 +2,13 @@
 
 Plain-English summary of each release.
 
+## Unreleased
+
+- **Durable Object backup & Guided Installer alignment:** `npm run backup` now auto-discovers `VaultCoordinator` snapshots (via `POST /api/backup/snapshot` or R2 snapshot listing) and refuses to silently export a stale pre-0.4 `vault/manifest.json` on Durable Object deployments; `/setup/trigger-update` exports a checksummed DO snapshot before invoking Cloudflare Deploy Hooks; and the desktop Guided Installer (`src/installer/core.ts`) now sets `VAULT_ENGINE=do` so new local wizard deployments use `VaultCoordinator` delta sync.
+- **Plugin folder, chained & unsynced rename tracking + conflict resolution:** Extracted `recordLocalRename` and `recordLocalDelete` so folder renames, chained offline renames (`A -> B -> C` and `A -> B -> A`), and newly created notes renamed before first sync (`Untitled.md -> Ideas.md`) sync immediately with rename history preserved; switched delta preflight size checks to exact UTF-8 bytes; and marked resolved `"Keep this device"` conflicts dirty so delta sync uploads them immediately.
+- **Attachment case-collision guard & MCP `fetch` parity:** `VaultCoordinator.writeAttachment` now rejects case-colliding filenames with `409 Conflict` instead of overwriting via SQLite `INSERT OR REPLACE`; outbox attachment indexing caches `listAttachments()` once per batch; and MCP `fetch` now accepts indexed attachment search-result IDs while keeping excluded folders blocked.
+- **Markdown parser, search precision & dependency audit fixes:** `parseNote` strips leading UTF-8 BOMs, accepts trailing spaces on opening `---`, supports singular `tag`/`alias` keys and ISO datetime `date` properties, enforces CommonMark fenced-code rules (single-line triple-backtick inline code and 4-backtick outer fences), and fixes `lineEnd` at >1,200-char line boundaries; `searchNotes` uses exact index-backed prefix bounds (`>=` / `<`) instead of case-insensitive wildcard `LIKE`; `getContext` excludes self-links; `/setup/import` deduplicates same-batch filename collisions; `/api/history` accepts `limit` up to 100; and `ws` is pinned to `8.23.4` (`0` `npm audit` vulnerabilities).
+
 ## 0.4.3
 
 - **Free-tier write budgets, backup retention & security hardening:** Added an 80k D1 daily write budget, `sha`-based skipping of unchanged revisions, quiet zero-write idle runs, bounded Durable Object journal compaction (5k rows/run), automatic 14-snapshot R2 backup pruning, deep-subheading chunk coalescing to reduce Vectorize usage, one-click OAuth connection revocation in `/setup`, and zero `npm audit` vulnerabilities.

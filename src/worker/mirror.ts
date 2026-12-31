@@ -302,6 +302,7 @@ async function syncMirrorFromOutbox(env: Env, vault: DurableVaultClient) {
   }
   let estimatedRows = 0;
   const changedPaths = new Set<string>();
+  let cachedAttachments: Map<string, RemoteAttachment> | null = null;
   let processed = 0, failed = 0, newDeadLetters = 0;
   let quotaDeferred = false;
   let deferredUntilMs: number | null = batch.next_retry_at ?? null;
@@ -323,9 +324,15 @@ async function syncMirrorFromOutbox(env: Env, vault: DurableVaultClient) {
       if (item.deleted) {
         await retire(env, item.path, true);
       } else if (item.kind === 'attachment') {
-        const atts = (await vault.listAttachments()).attachments;
-        const att = atts.find(a => a.path === item.path);
-        if (att) await indexAttachment(env, att, String(batch.head_seq));
+        if (!cachedAttachments) {
+          const atts = (await vault.listAttachments()).attachments;
+          cachedAttachments = new Map(atts.map(a => [a.path, a]));
+        }
+        const att = cachedAttachments.get(item.path);
+        if (att) {
+          await indexAttachment(env, att, String(batch.head_seq));
+          estimatedRows += ROWS_PER_CHUNK;
+        }
       } else {
         const existing = await env.DB.prepare('SELECT sha FROM notes WHERE path=? AND active=1').bind(item.path).first<{sha: string}>();
         if (!item.old_path && existing?.sha === item.sha) {

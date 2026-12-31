@@ -71,8 +71,10 @@ try {
   const db = await mf.getD1Database('DB');
   const s1 = await readFile('migrations/0001_initial.sql', 'utf8');
   const s2 = await readFile('migrations/0002_delta_sync.sql', 'utf8');
+  const s3 = await readFile('migrations/0003_link_lookup_index.sql', 'utf8');
   await db.exec(s1.replace(/CREATE TRIGGER[\s\S]*?END;/g, s => s.replace(/\n/g, ' ')).replace(/CREATE TABLE[\s\S]*?\);/g, s => s.replace(/\n/g, ' ')));
   await db.exec(s2.split('\n').filter(l => l.trim() && !l.trim().startsWith('--')).join('\n'));
+  await db.exec(s3.split('\n').filter(l => l.trim() && !l.trim().startsWith('--')).join('\n'));
 
   const api = async (path, method = 'GET', body) => {
     const res = await mf.dispatchFetch(ORIGIN + path, {

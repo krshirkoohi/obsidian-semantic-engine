@@ -24,6 +24,129 @@ export interface SyncState {
 }
 export const emptyState = (): SyncState => ({files:{},deleted:[],conflicts:{},dirty:[],pendingRenames:{}});
 
+/**
+ * Records a local file or folder deletion in `SyncState`, cleaning up any unsynced
+ * dirty markers or pending renames whose destination vanished before syncing.
+ */
+export function recordLocalDelete(state: SyncState, deletedPath: string): boolean {
+  state.dirty ??= [];
+  state.pendingRenames ??= {};
+  const matches = (p: string) => p === deletedPath || p.startsWith(deletedPath + '/');
+  let changed = false;
+
+  // If a pending rename destination was deleted before sync, the original tracked source is deleted.
+  for (const [dest, origOld] of Object.entries(state.pendingRenames)) {
+    if (matches(dest)) {
+      delete state.pendingRenames[dest];
+      if (state.files[origOld] && !state.deleted.includes(origOld)) state.deleted.push(origOld);
+      changed = true;
+    }
+  }
+
+  const beforeDirty = state.dirty.length;
+  state.dirty = state.dirty.filter(p => !matches(p));
+  if (state.dirty.length !== beforeDirty) changed = true;
+
+  const tracked = Object.keys(state.files).filter(matches);
+  for (const p of tracked) {
+    if (!state.deleted.includes(p)) {
+      state.deleted.push(p);
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+/**
+ * Records a local file or folder rename in `SyncState`.
+ * Correctly handles:
+ * 1. Single-note renames (`A.md -> B.md`)
+ * 2. Folder renames (`Projects/Alpha -> Projects/Beta`) across all nested notes
+ * 3. Chained renames before sync (`A.md -> B.md -> C.md` collapses to `A.md -> C.md`; `A -> B -> A` cancels)
+ * 4. Newly created notes renamed before their first sync (`Untitled.md -> Ideas.md` stays dirty)
+ */
+export function recordLocalRename(
+  state: SyncState,
+  oldPath: string,
+  newPath: string,
+  currentMarkdownPaths: string[] = []
+): boolean {
+  if (!oldPath || !newPath || oldPath === newPath) return false;
+  state.dirty ??= [];
+  state.pendingRenames ??= {};
+  const matchesOld = (p: string) => p === oldPath || p.startsWith(oldPath + '/');
+  const remap = (p: string) => (p === oldPath ? newPath : newPath + p.slice(oldPath.length));
+  const addDirty = (p: string) => {
+    if (/\.md$/i.test(p) && !state.dirty!.includes(p)) state.dirty!.push(p);
+  };
+  let changed = false;
+
+  // 1. Collapse chained renames (e.g. A -> B -> C becomes pendingRenames[C] = A).
+  const chainedSources = new Set<string>();
+  for (const [currDest, origOld] of Object.entries(state.pendingRenames)) {
+    if (!matchesOld(currDest)) continue;
+    delete state.pendingRenames[currDest];
+    const nextDest = remap(currDest);
+    chainedSources.add(origOld);
+    if (nextDest === origOld) {
+      // Renamed back to its original synced path before sync: cancel rename & deletion, keep dirty.
+      state.deleted = state.deleted.filter(p => p !== origOld);
+      addDirty(origOld);
+    } else if (/\.md$/i.test(nextDest)) {
+      state.pendingRenames[nextDest] = origOld;
+      if (!state.deleted.includes(origOld)) state.deleted.push(origOld);
+      addDirty(nextDest);
+    }
+    changed = true;
+  }
+
+  // 2. Tracked synced files (single file or all notes inside a renamed folder).
+  for (const tracked of Object.keys(state.files)) {
+    if (!matchesOld(tracked) || chainedSources.has(tracked)) continue;
+    const nextDest = remap(tracked);
+    if (!state.deleted.includes(tracked)) state.deleted.push(tracked);
+    if (/\.md$/i.test(nextDest) && !state.pendingRenames[nextDest]) {
+      state.pendingRenames[nextDest] = tracked;
+      addDirty(nextDest);
+    }
+    changed = true;
+  }
+
+  // 3. Remap unsynced dirty paths (e.g. Cmd+N `Untitled.md` immediately renamed to `Ideas.md`).
+  const nextDirty = new Set<string>();
+  for (const d of state.dirty) {
+    if (matchesOld(d)) {
+      const mapped = remap(d);
+      if (/\.md$/i.test(mapped)) nextDirty.add(mapped);
+      changed = true;
+    } else {
+      nextDirty.add(d);
+    }
+  }
+  state.dirty = [...nextDirty];
+
+  // 4. Ensure new Markdown target(s) (including files inside a newly renamed folder) are marked dirty.
+  if (/\.md$/i.test(newPath)) {
+    if (!state.dirty.includes(newPath)) {
+      state.dirty.push(newPath);
+      changed = true;
+    }
+    state.deleted = state.deleted.filter(p => p !== newPath);
+  } else {
+    for (const p of currentMarkdownPaths) {
+      if ((p === newPath || p.startsWith(newPath + '/')) && /\.md$/i.test(p)) {
+        if (!state.dirty.includes(p)) {
+          state.dirty.push(p);
+          changed = true;
+        }
+        state.deleted = state.deleted.filter(del => del !== p);
+      }
+    }
+  }
+
+  return changed;
+}
+
 export function isConflictError(e: unknown): boolean {
   if (e instanceof HttpError) {
     return e.status >= 400 && e.status < 500 && e.status !== 408 && e.status !== 429;
@@ -519,7 +642,7 @@ export async function syncVaultDelta(
     const text = await local.read(newPath);
     const oldBase = state.files[oldPath];
     if (text !== null && oldBase && (await local.read(oldPath)) === null) {
-      if (text.length > MAX_NOTE_BYTES) { markTooLarge(newPath); handledPaths.add(newPath); handledPaths.add(oldPath); continue; }
+      if (pushEncoder.encode(text).length > MAX_NOTE_BYTES) { markTooLarge(newPath); handledPaths.add(newPath); handledPaths.add(oldPath); continue; }
       const hash = await digest(text);
       const opId = `ren-${(await digest(`${deviceId}:${oldPath}:${newPath}:${oldBase.sha}:${hash}`)).slice(0, 32)}`;
       pendingOps.push({
@@ -546,7 +669,7 @@ export async function syncVaultDelta(
       state.dirty = state.dirty.filter(p => p !== path);
       continue;
     }
-    if (text.length > MAX_NOTE_BYTES) { markTooLarge(path); handledPaths.add(path); continue; }
+    if (pushEncoder.encode(text).length > MAX_NOTE_BYTES) { markTooLarge(path); handledPaths.add(path); continue; }
     const expected = base ? base.sha : null;
     const opId = `put-${(await digest(`${deviceId}:${path}:${expected || 'new'}:${hash}`)).slice(0, 32)}`;
     pendingOps.push({

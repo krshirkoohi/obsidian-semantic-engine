@@ -19,6 +19,7 @@ import { assertNotRateLimited, constantTimeEqual, escapeHtml, listOAuthGrants, r
 import { requestSync } from './mcp';
 import { mirrorStatus } from './mirror';
 import { R2Vault } from './r2';
+import { DurableVaultClient } from './vault-client';
 import { searchNotes } from './search';
 import type { Env } from './types';
 import { openVault } from './vault';
@@ -707,10 +708,12 @@ export async function handleSetupRoute(
   // Configured: handle login / logout
   if (path === '/setup/login' && request.method === 'POST') {
     assertSameOriginPost(request, origin);
-    await rateLimit(request, runtime.env);
+    await assertNotRateLimited(request, runtime.env, 'setup-login');
     const form = await request.formData();
-    const password = String(form.get('password') || '').trim();
+    const rawPassword = String(form.get('password') || '');
+    const password = runtime.env.OWNER_PASSWORD === runtime.env.OWNER_PASSWORD.trim() ? rawPassword.trim() : rawPassword;
     if (!(await secretMatches(password, runtime.env.OWNER_PASSWORD))) {
+      await rateLimit(request, runtime.env, { scope: 'setup-login', limit: 20 });
       return renderLoginPage('Incorrect Owner Password. Please try again.');
     }
     const sessionToken = randomHex(32);
@@ -815,6 +818,7 @@ export async function handleSetupRoute(
     const vault = openVault(runtime.env);
     const imported: string[] = [];
     const skipped: { filename: string; reason: string }[] = [];
+    const usedBatchPathsLower = new Set<string>();
 
     for (const item of body.files) {
       const validation = validateImportFile(item.filename, item.content, item.format);
@@ -822,7 +826,14 @@ export async function handleSetupRoute(
         skipped.push({ filename: item.filename, reason: validation.reason });
         continue;
       }
-      const targetPath = sanitiseImportFilename(item.filename, item.folder);
+      const baseTargetPath = sanitiseImportFilename(item.filename, item.folder);
+      let targetPath = baseTargetPath;
+      if (usedBatchPathsLower.has(targetPath.toLowerCase())) {
+        const stem = baseTargetPath.replace(/\.md$/i, '');
+        let suffix = 2;
+        while (usedBatchPathsLower.has(`${stem} (${suffix}).md`.toLowerCase())) suffix++;
+        targetPath = `${stem} (${suffix}).md`;
+      }
       const baseTitle = targetPath.split('/').pop()!.replace(/\.md$/i, '');
       const markdown = validation.format === 'html' ? htmlToMarkdown(item.content, baseTitle) : item.content;
       if (new TextEncoder().encode(markdown).length > MAX_NOTE_BYTES) {
@@ -837,6 +848,7 @@ export async function handleSetupRoute(
           if (!(e instanceof HttpError && e.status === 404)) throw e;
         }
         await vault.write(targetPath, markdown, existingSha);
+        usedBatchPathsLower.add(targetPath.toLowerCase());
         imported.push(targetPath);
       } catch (e) {
         skipped.push({ filename: item.filename, reason: e instanceof Error ? e.message : 'Skipped.' });
@@ -887,19 +899,28 @@ export async function handleSetupRoute(
     if (hookUrl.protocol !== 'https:' || !hookUrl.hostname.endsWith('cloudflare.com')) {
       throw new HttpError(400, 'Deploy Hook URL must be an HTTPS Cloudflare endpoint.');
     }
-    // Back up R2 manifest before triggering remote rebuild.
+    // Back up VaultCoordinator DO snapshot (or legacy R2 manifest) before triggering remote rebuild.
+    let backedUp = false;
+    let snapshotKey: string | undefined;
     if (runtime.env.STORAGE_BACKEND === 'r2' && runtime.env.VAULT_R2) {
-      const vault = new R2Vault(runtime.env);
-      const manifestObj = await runtime.env.VAULT_R2.get('vault/manifest.json');
-      if (manifestObj) {
-        const snapKey = `vault/backups/pre-update-v${APP_VERSION}-${Date.now()}.json`;
-        await runtime.env.VAULT_R2.put(snapKey, await manifestObj.text());
+      if (runtime.env.VAULT_ENGINE === 'do' && runtime.env.VAULT) {
+        const snap = await new DurableVaultClient(runtime.env).exportBackupSnapshot();
+        backedUp = true;
+        snapshotKey = snap.key;
+      } else {
+        const vault = new R2Vault(runtime.env);
+        const manifestObj = await runtime.env.VAULT_R2.get('vault/manifest.json');
+        if (manifestObj) {
+          snapshotKey = `vault/backups/pre-update-v${APP_VERSION}-${Date.now()}.json`;
+          await runtime.env.VAULT_R2.put(snapshotKey, await manifestObj.text());
+          backedUp = true;
+        }
+        void vault;
       }
-      void vault;
     }
     const res = await fetch(hookUrl.toString(), { method: 'POST' });
     if (!res.ok) throw new HttpError(502, 'Could not trigger Cloudflare Deploy Hook.');
-    return Response.json({ triggered: true, backed_up: true });
+    return Response.json({ triggered: true, backed_up: backedUp, ...(snapshotKey ? { snapshot_key: snapshotKey } : {}) });
   }
 
   return new Response('Not found', { status: 404 });

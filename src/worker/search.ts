@@ -5,7 +5,21 @@ import type { Env, ChunkRow, NoteRow } from './types';
 import { included, includedAttachment } from '../shared';
 import { openVault } from './vault';
 
-const day = z.string().refine(v => !!validDate(v), 'Use a real YYYY-MM-DD date.');
+const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use a real YYYY-MM-DD date.').refine(v => !!validDate(v), 'Use a real YYYY-MM-DD date.');
+
+/**
+ * Exclusive upper bound for an exact UTF-8 / BINARY prefix scan (`c.path >= prefix AND c.path < upper`).
+ * Uses SQLite's `chunks_path` B-tree index, preserves case sensitivity, and avoids SQL LIKE `%` / `_` wildcards.
+ */
+function prefixUpperBound(prefix: string): string | null {
+  const cps = [...prefix];
+  for (let i = cps.length - 1; i >= 0; i--) {
+    const cp = cps[i].codePointAt(0)!;
+    const next = cp === 0xd7ff ? 0xe000 : cp < 0x10ffff ? cp + 1 : null;
+    if (next !== null) return cps.slice(0, i).join('') + String.fromCodePoint(next);
+  }
+  return null;
+}
 
 export const searchModeSchema = z.enum(['hybrid', 'semantic', 'keyword']).default('hybrid');
 export type SearchMode = z.infer<typeof searchModeSchema>;
@@ -68,7 +82,16 @@ export async function searchNotes(env: Env, input: SearchInput) {
           // Push date and path_prefix predicates into SQL so narrow filters do not lose slots to out-of-range matches.
           const conds = ['chunks_fts MATCH ?', 'n.active = 1'];
           const params: unknown[] = [fts];
-          if (args.path_prefix) { conds.push('c.path LIKE ?'); params.push(`${args.path_prefix}%`); }
+          if (args.path_prefix) {
+            const upper = prefixUpperBound(args.path_prefix);
+            if (upper !== null) {
+              conds.push('c.path >= ? AND c.path < ?');
+              params.push(args.path_prefix, upper);
+            } else {
+              conds.push('substr(c.path, 1, ?) = ?');
+              params.push([...args.path_prefix].length, args.path_prefix);
+            }
+          }
           if (args.date_from) { conds.push('n.date IS NOT NULL AND n.date >= ?'); params.push(args.date_from); }
           if (args.date_to) { conds.push('n.date IS NOT NULL AND n.date <= ?'); params.push(args.date_to); }
           lexical = (
@@ -306,7 +329,7 @@ export async function searchNotes(env: Env, input: SearchInput) {
 export async function getContext(env: Env, path: string) {
   const vault = openVault(env);
   const note = await env.DB.prepare('SELECT * FROM notes WHERE path=? AND active=1').bind(path).first<NoteRow>();
-  const links = await env.DB.prepare(`SELECT DISTINCT n.path,n.title FROM links l JOIN notes n ON n.path=CASE WHEN l.source=? THEN l.target ELSE l.source END WHERE (l.source=? OR l.target=?) AND n.active=1 LIMIT 20`).bind(path, path, path).all();
+  const links = await env.DB.prepare(`SELECT DISTINCT n.path,n.title FROM links l JOIN notes n ON n.path=CASE WHEN l.source=? THEN l.target ELSE l.source END WHERE (l.source=? OR l.target=?) AND n.active=1 AND n.path<>? LIMIT 20`).bind(path, path, path, path).all();
   const excluded = vault.excluded;
   const fullContent = note ? (note.content || (note.sha ? await vault.blob(note.sha) : '')) : '';
   return {

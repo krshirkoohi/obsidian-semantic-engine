@@ -58,12 +58,14 @@ async function freshOneClickHarness(extraBindings: Record<string, string> = {}) 
   const db = await mf.getD1Database('DB');
   const schema = await readFile('migrations/0001_initial.sql', 'utf8');
   const schema2 = await readFile('migrations/0002_delta_sync.sql', 'utf8');
+  const schema3 = await readFile('migrations/0003_link_lookup_index.sql', 'utf8');
   await db.exec(
     schema
       .replace(/CREATE TRIGGER[\s\S]*?END;/g, s => s.replace(/\n/g, ' '))
       .replace(/CREATE TABLE[\s\S]*?\);/g, s => s.replace(/\n/g, ' '))
   );
   await db.exec(schema2.split('\n').filter(l => l.trim() && !l.trim().startsWith('--')).join('\n'));
+  await db.exec(schema3.split('\n').filter(l => l.trim() && !l.trim().startsWith('--')).join('\n'));
   const bindings = await mf.getBindings();
   const call = (path: string, init: RequestInit = {}) => mf.dispatchFetch(FRESH_ORIGIN + path, init as any);
   const sync = async () => {

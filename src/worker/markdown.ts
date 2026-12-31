@@ -10,15 +10,19 @@ function strings(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((v): v is string => typeof v === 'string') : [];
 }
 export function validDate(value: unknown): string | null {
-  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
-  const d = new Date(value + 'T00:00:00Z');
-  return Number.isFinite(+d) && d.toISOString().slice(0, 10) === value ? value : null;
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  const m = trimmed.match(/^(\d{4}-\d{2}-\d{2})(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/);
+  if (!m) return null;
+  const dayPart = m[1];
+  const d = new Date(dayPart + 'T00:00:00Z');
+  return Number.isFinite(+d) && d.toISOString().slice(0, 10) === dayPart ? dayPart : null;
 }
 export async function parseNote(path: string, sha: string, text: string): Promise<ParsedNote> {
   notePath(path);
-  const lines = text.replace(/\r\n/g, '\n').split('\n');
+  const lines = text.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').split('\n');
   let properties: Record<string, unknown> = {}, start = 0;
-  if (lines[0] === '---') {
+  if (/^---\s*$/.test(lines[0])) {
     const end = lines.findIndex((s, i) => i > 0 && /^(---|\.\.\.)\s*$/.test(s));
     if (end > 0) {
       const doc = parseDocument(lines.slice(1, end).join('\n'), { uniqueKeys: true });
@@ -30,12 +34,15 @@ export async function parseNote(path: string, sha: string, text: string): Promis
   }
   const base = path.split('/').pop()!.replace(/\.md$/i, '');
   const title = typeof properties.title === 'string' ? properties.title : (lines.slice(start).find(l => /^#\s+/.test(l))?.replace(/^#\s+/, '') || base);
-  const date = validDate(properties.date) || validDate(base);
-  const dateSource = validDate(properties.date) ? 'frontmatter.date' : date ? 'filename' : null;
-  const tags = new Set(strings(properties.tags).flatMap(x => x.split(/[\s,]+/)).map(x => x.replace(/^#/, '')).filter(Boolean));
+  const fmDate = validDate(properties.date);
+  const date = fmDate || validDate(base);
+  const dateSource = fmDate ? 'frontmatter.date' : date ? 'filename' : null;
+  const rawTags = [...strings(properties.tags), ...strings(properties.tag)];
+  const tags = new Set(rawTags.flatMap(x => x.split(/[\s,]+/)).map(x => x.replace(/^#/, '')).filter(Boolean));
+  const rawAliases = [...new Set([...strings(properties.aliases), ...strings(properties.alias)])];
   const links = new Set<string>();
   const chunks: ParsedNote['chunks'] = [];
-  let heading = title, buffer: string[] = [], lineStart = start + 1, inCode = false, fence = '';
+  let heading = title, buffer: string[] = [], lineStart = start + 1, inCode = false, fenceChar = '', fenceLen = 0;
   async function flush(end: number) {
     const content = buffer.join('\n').trim();
     if (content) chunks.push({ id: await digest(`${path}\0${sha}\0${chunks.length}`), heading, content, lineStart, lineEnd: end });
@@ -43,9 +50,26 @@ export async function parseNote(path: string, sha: string, text: string): Promis
   }
   for (let i = start; i < lines.length; i++) {
     const line = lines[i];
-    const mark = line.match(/^\s*(`{3,}|~{3,})/);
-    if (mark) { if (!inCode) { inCode = true; fence = mark[1][0]; } else if (mark[1][0] === fence) inCode = false; }
-    if (!inCode && !mark) {
+    let isFenceLine = false;
+    if (!inCode) {
+      const open = line.match(/^\s*(`{3,}|~{3,})(.*)$/);
+      // CommonMark §4.5: backtick code fence info strings cannot contain backticks (excludes single-line ```inline```).
+      if (open && (open[1][0] !== '`' || !open[2].includes('`'))) {
+        inCode = true;
+        fenceChar = open[1][0];
+        fenceLen = open[1].length;
+        isFenceLine = true;
+      }
+    } else {
+      const close = line.match(/^\s*(`{3,}|~{3,})\s*$/);
+      if (close && close[1][0] === fenceChar && close[1].length >= fenceLen) {
+        inCode = false;
+        fenceChar = '';
+        fenceLen = 0;
+        isFenceLine = true;
+      }
+    }
+    if (!inCode && !isFenceLine) {
       const headingMatch = line.match(/^(#{1,6})\s+/);
       if (headingMatch) {
         const level = headingMatch[1].length;
@@ -67,14 +91,14 @@ export async function parseNote(path: string, sha: string, text: string): Promis
     // Bound every embedding input, including exceptionally long source lines.
     for (let j = 0; j < Math.max(1, line.length); j += 1200) {
       const part = line.slice(j, j + 1200);
-      if (buffer.join('\n').length + part.length > 1200) await flush(i + 1);
+      if (buffer.join('\n').length + part.length > 1200) await flush(j === 0 ? i : i + 1);
       if (!buffer.length) lineStart = i + 1;
       buffer.push(part);
     }
   }
   await flush(lines.length);
   if (!chunks.length) chunks.push({ id: await digest(`${path}\0${sha}\0${0}`), heading: title, content: title, lineStart: 1, lineEnd: lines.length });
-  return { title, properties, tags: [...tags], aliases: strings(properties.aliases), date, dateSource, links: [...links].filter(Boolean), chunks };
+  return { title, properties, tags: [...tags], aliases: rawAliases, date, dateSource, links: [...links].filter(Boolean), chunks };
 }
 export function resolveLink(source: string, link: string, paths: Set<string>, aliases: Map<string, string[]>): string | null {
   const target = link.replace(/\.md$/i, '');

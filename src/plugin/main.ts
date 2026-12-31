@@ -1,6 +1,6 @@
 import { Notice, Plugin, PluginSettingTab, Setting, TFile, requestUrl, normalizePath, Modal } from 'obsidian';
 import { APP_VERSION, CONFLICT_FOLDER, digest, endpoint, included, includedAttachment, HttpError, type NoteContent, type RemoteAttachment, type RemoteNote } from '../shared';
-import { conflictSourcePath, emptyState, syncVault, syncVaultDelta, sweepDeliveries, type DeliveryPage, type DeliveryQuery, type ReceiptMark, type DeltaRemoteVault, type LocalVault, type RemoteVault, type SyncProgress, type SyncState } from './sync';
+import { conflictSourcePath, emptyState, recordLocalDelete, recordLocalRename, syncVault, syncVaultDelta, sweepDeliveries, type DeliveryPage, type DeliveryQuery, type ReceiptMark, type DeltaRemoteVault, type LocalVault, type RemoteVault, type SyncProgress, type SyncState } from './sync';
 import { loadPersistedState, savePersistedState } from './state-store';
 import { attachmentConflictPath, emptyAttachmentState, syncAttachments, type AttachmentSyncState, type LocalBinaryVault, type RemoteBinaryVault } from './attachments';
 import { applyPluginUpdate, checkLatestPluginRelease, type UpdateCheckResult } from './updater';
@@ -170,9 +170,7 @@ export default class SemanticEnginePlugin extends Plugin {
       }));
       this.registerEvent(this.app.vault.on('delete', file => {
         if (!this.suppress.has(file.path)) {
-          const deleted = Object.keys(this.state.files).filter(p => p === file.path || p.startsWith(file.path + '/'));
-          if (deleted.length) {
-            this.state.deleted = [...new Set([...this.state.deleted, ...deleted])];
+          if (recordLocalDelete(this.state, file.path)) {
             this.scheduleCheckpoint();
           }
           const deletedAtt = Object.keys(this.attachmentState.files).filter(p => p === file.path || p.startsWith(file.path + '/'));
@@ -185,12 +183,10 @@ export default class SemanticEnginePlugin extends Plugin {
       }));
       this.registerEvent(this.app.vault.on('rename', (file, old) => {
         if (!this.suppress.has(old)) {
-          const deleted = Object.keys(this.state.files).filter(p => p === old || p.startsWith(old + '/'));
-          if (deleted.length) {
-            this.state.deleted = [...new Set([...this.state.deleted, ...deleted])];
-            if (/\.md$/i.test(file.path) && this.state.files[old]) {
-              this.state.pendingRenames = { ...(this.state.pendingRenames || {}), [file.path]: old };
-            }
+          const mdUnderNew = /\.md$/i.test(file.path)
+            ? [file.path]
+            : this.app.vault.getMarkdownFiles().map(f => f.path).filter(p => p === file.path || p.startsWith(file.path + '/'));
+          if (recordLocalRename(this.state, old, file.path, mdUnderNew)) {
             this.scheduleCheckpoint();
           }
           const deletedAtt = Object.keys(this.attachmentState.files).filter(p => p === old || p.startsWith(old + '/'));
@@ -357,7 +353,7 @@ export default class SemanticEnginePlugin extends Plugin {
       paths: async () => this.app.vault.getFiles().map(f => f.path).filter(p => includedAttachment(p, this.excluded)),
       stat: async path => {
         const f = this.app.vault.getAbstractFileByPath(path);
-        return f instanceof TFile ? { mtime: f.stat.mtime, size: f.stat.size } : null;
+        return f instanceof TFile && f.stat ? { mtime: f.stat.mtime, size: f.stat.size } : null;
       },
       readBinary: async path => {
         const f = this.app.vault.getAbstractFileByPath(path);
@@ -430,7 +426,7 @@ export default class SemanticEnginePlugin extends Plugin {
     return {
       paths: async () => this.app.vault.getMarkdownFiles().map(f => f.path).filter(p => included(p, this.excluded)),
       read: async path => { const f = this.app.vault.getAbstractFileByPath(path); return f instanceof TFile ? this.app.vault.read(f) : null; },
-      stat: async path => { const f = this.app.vault.getAbstractFileByPath(path); return f instanceof TFile ? { mtime: f.stat.mtime, size: f.stat.size } : null; },
+      stat: async path => { const f = this.app.vault.getAbstractFileByPath(path); return f instanceof TFile && f.stat ? { mtime: f.stat.mtime, size: f.stat.size } : null; },
       replace: async (path, content, expected) => {
         this.suppress.add(path);
         try {
@@ -671,6 +667,10 @@ export default class SemanticEnginePlugin extends Plugin {
     if (this.busy) { new Notice('Wait for sync to finish.'); return false; }
     this.busy = true;
     try {
+      const clearQueued = () => {
+        this.state.dirty = (this.state.dirty || []).filter(p => p !== path);
+        if (this.state.pendingRenames) delete this.state.pendingRenames[path];
+      };
       const existing = this.app.vault.getAbstractFileByPath(path);
       if (existing instanceof TFile) {
         const local = await this.app.vault.read(existing);
@@ -681,8 +681,10 @@ export default class SemanticEnginePlugin extends Plugin {
         if (!remote) {
           if (choice === 'local') {
             const saved = await this.remote().write(path, local, null);
-            this.state.files[path] = { sha: saved.sha, hash: await digest(local) };
+            const st = existing.stat ? { mtime: existing.stat.mtime, size: existing.stat.size } : {};
+            this.state.files[path] = { sha: saved.sha, hash: await digest(local), ...st };
             this.state.deleted = this.state.deleted.filter(p => p !== path);
+            clearQueued();
             delete this.state.conflicts[path];
             await this.checkpoint();
             await this.api('/api/sync', 'POST', {});
@@ -694,6 +696,7 @@ export default class SemanticEnginePlugin extends Plugin {
           await this.local().trash(path, local);
           delete this.state.files[path];
           this.state.deleted = this.state.deleted.filter(p => p !== path);
+          clearQueued();
           delete this.state.conflicts[path];
           await this.checkpoint();
           new Notice('Accepted cloud deletion (local backup kept in Semantic Engine Conflicts).');
@@ -704,8 +707,17 @@ export default class SemanticEnginePlugin extends Plugin {
         if (choice === 'remote') {
           await this.local().conflict(path, local, await digest(local));
           await this.local().replace(path, remote.content, local);
+          const postFile = this.app.vault.getAbstractFileByPath(path);
+          const postStat = postFile instanceof TFile && postFile.stat ? { mtime: postFile.stat.mtime, size: postFile.stat.size } : {};
+          this.state.files[path] = { sha: remote.sha, hash: await digest(remote.content), ...postStat };
+          clearQueued();
+        } else {
+          // Keep local copy: set baseline to remote SHA and mark dirty so delta sync uploads immediately.
+          this.state.files[path] = { sha: remote.sha, hash: await digest(remote.content) };
+          if (this.state.pendingRenames) delete this.state.pendingRenames[path];
+          this.state.dirty ??= [];
+          if (!this.state.dirty.includes(path)) this.state.dirty.push(path);
         }
-        this.state.files[path] = { sha: remote.sha, hash: await digest(remote.content) };
         this.state.deleted = this.state.deleted.filter(p => p !== path);
         delete this.state.conflicts[path];
         await this.checkpoint();
@@ -719,6 +731,7 @@ export default class SemanticEnginePlugin extends Plugin {
         await this.remote().remove(path, remote.sha);
         delete this.state.files[path];
         this.state.deleted = this.state.deleted.filter(p => p !== path);
+        clearQueued();
         delete this.state.conflicts[path];
         await this.checkpoint();
         await this.api('/api/sync', 'POST', {});
@@ -726,8 +739,11 @@ export default class SemanticEnginePlugin extends Plugin {
         return true;
       }
       await this.local().replace(path, remote.content, null);
-      this.state.files[path] = { sha: remote.sha, hash: await digest(remote.content) };
+      const restoredFile = this.app.vault.getAbstractFileByPath(path);
+      const restoredStat = restoredFile instanceof TFile && restoredFile.stat ? { mtime: restoredFile.stat.mtime, size: restoredFile.stat.size } : {};
+      this.state.files[path] = { sha: remote.sha, hash: await digest(remote.content), ...restoredStat };
       this.state.deleted = this.state.deleted.filter(p => p !== path);
+      clearQueued();
       delete this.state.conflicts[path];
       await this.checkpoint();
       new Notice('Cloud copy restored to this device.');

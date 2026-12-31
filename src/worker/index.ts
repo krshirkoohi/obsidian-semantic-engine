@@ -16,7 +16,7 @@ export { VaultCoordinator } from './vault-do';
 async function routes(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   const url = new URL(request.url), path = url.pathname;
   if (path === '/authorize') return authorise(request,env);
-  if (path === '/' && request.method === 'GET') return new Response('Obsidian Semantic Engine. Private cloud notes, searchable through authenticated MCP at /mcp. See https://github.com/krshirkoohi/obsidian-semantic-engine for installation and privacy details.', {headers:{'Content-Type':'text/plain; charset=utf-8'}});
+  if (path === '/' && request.method === 'GET') return new Response('Obsidian Semantic Engine. Private cloud notes, searchable through authenticated MCP at /mcp. Open /setup to manage devices or sign in. See https://github.com/krshirkoohi/obsidian-semantic-engine for installation and privacy details.', {headers:{'Content-Type':'text/plain; charset=utf-8'}});
   if (!path.startsWith('/api/')) return new Response('Not found',{status:404});
   await assertNotRateLimited(request, env, 'api-auth-fail');
   if (!await secretMatches(request.headers.get('Authorization')?.replace(/^Bearer /,'') || '',env.SYNC_TOKEN)) {
@@ -147,7 +147,8 @@ async function routes(request: Request, env: Env, ctx: ExecutionContext): Promis
   if (path === '/api/history' && request.method === 'GET') {
     const vault = openVault(env);
     if (!isTrackedR2Vault(vault)) throw new HttpError(400,'Use GitHub history for this backend.');
-    return Response.json(await vault.history(url.searchParams.get('path') || '', 10));
+    const limit = z.coerce.number().int().min(1).max(100).parse(url.searchParams.get('limit') ?? '10');
+    return Response.json(await vault.history(url.searchParams.get('path') || '', limit));
   }
   if (path === '/api/note' && request.method === 'PUT') {
     const body = writeSchema.parse(await request.json()), result = await openVault(env).write(body.path,body.content,body.expected_sha);

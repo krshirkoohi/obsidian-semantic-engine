@@ -358,11 +358,14 @@ export async function provisionAndDeploy(
     config.name = workerName;
     config.main = join(root, 'src', 'worker', 'index.ts');
     config.vars = {
+      ...base.vars,
       PUBLIC_URL: origin,
       VAULT_NAME: vaultName,
       EXCLUDED_PREFIXES: options.excludedPrefixes ?? 'Private\nTemplates',
       ENABLE_CHATGPT_WRITES: options.enableWrites ? 'true' : 'false',
       STORAGE_BACKEND: 'r2',
+      VAULT_ENGINE: 'do',
+      UPDATE_CHANNEL: base.vars?.UPDATE_CHANNEL || 'stable',
     };
     delete config.r2_buckets;
     delete config.d1_databases;
@@ -403,6 +406,7 @@ export async function provisionAndDeploy(
     VAULT_NAME: vaultName,
     ENABLE_CHATGPT_WRITES: options.enableWrites ? 'true' : 'false',
     STORAGE_BACKEND: 'r2',
+    VAULT_ENGINE: config.vars?.VAULT_ENGINE || 'do',
   };
   await writeFile(configPath, JSON.stringify(config, null, 2) + '\n', { mode: 0o600 });
 

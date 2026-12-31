@@ -1714,6 +1714,16 @@ export class VaultCoordinator {
       const cur = this.getHead(path, 'attachment');
       const liveSha = cur && !cur.deleted ? cur.sha : null;
       if (liveSha !== expectedSha) throw new HttpError(409, 'The attachment changed on another device.');
+      const collision = sql
+        .exec<{ path: string }>(
+          `SELECT path FROM heads WHERE kind = 'attachment' AND deleted = 0 AND path_lower = ? AND path != ?`,
+          path.toLowerCase(),
+          path
+        )
+        .toArray();
+      if (collision.length) {
+        throw new HttpError(409, 'An attachment with this filename already exists (ignoring case).');
+      }
       sql.exec(
         `INSERT INTO journal(op_id, kind, path, old_path, sha, prev_sha, size, mime, deleted, at)
          VALUES (?, 'attachment_put', ?, NULL, ?, ?, ?, ?, 0, ?)`,
